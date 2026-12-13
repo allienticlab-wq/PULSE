@@ -1,11 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
   Ban,
+  Copy,
   CornerUpLeft,
+  Flag,
+  Forward,
   Info,
   Lock,
   Mic,
+  MoreVertical,
   Palette,
   Paperclip,
   Pencil,
@@ -15,6 +20,7 @@ import {
   Search,
   SendHorizontal,
   Smile,
+  Star,
   Timer,
   Trash2,
   Video,
@@ -47,7 +53,7 @@ import type { StickerGifItem } from '../lib/stickers.ts';
 import { formatDisappearingTtl } from '../lib/e2ee.ts';
 import { DEFAULT_WALLPAPER_ID, resolveThreadWallpaper } from '../lib/wallpapers.ts';
 import { Avatar } from './Avatar.tsx';
-import { MessageBubble } from './MessageBubble.tsx';
+import { MessageBubble, QUICK_REACTIONS } from './MessageBubble.tsx';
 import {
   AttachmentMenu,
   ContactShareModal,
@@ -108,6 +114,98 @@ interface ChatThreadProps {
   onReportMessage?: (msg: MessageDTO) => void;
 }
 
+interface MessageFeedListProps {
+  messages: MessageDTO[];
+  currentUserId: number;
+  isGroup: boolean;
+  hasCustomWallpaper: boolean;
+  highlightQuery: string;
+  onReply: (msg: MessageDTO) => void;
+  onForward: (msg: MessageDTO) => void;
+  onEdit: (msg: MessageDTO) => void;
+  onDeleteForMe: (msg: MessageDTO) => void;
+  onDeleteForEveryone: (msg: MessageDTO) => void;
+  onToggleReaction: (msgId: number, emoji: string) => void;
+  onToggleStar: (msgId: number) => void;
+  onTogglePin: (msgId: number) => void;
+  onVotePoll: (pollId: number, optionId: number) => void;
+  onStartDmWithUser: (userId: number) => void;
+  onJumpToMessage: (msgId: number) => void;
+  onReportMessage?: (msg: MessageDTO) => void;
+  onOpenMobileSheet: (msg: MessageDTO) => void;
+}
+
+// Isolated & memoized feed list so typing in the composer causes ZERO re-renders of messages
+const MessageFeedList = memo(function MessageFeedList({
+  messages,
+  currentUserId,
+  isGroup,
+  hasCustomWallpaper,
+  highlightQuery,
+  onReply,
+  onForward,
+  onEdit,
+  onDeleteForMe,
+  onDeleteForEveryone,
+  onToggleReaction,
+  onToggleStar,
+  onTogglePin,
+  onVotePoll,
+  onStartDmWithUser,
+  onJumpToMessage,
+  onReportMessage,
+  onOpenMobileSheet,
+}: MessageFeedListProps) {
+  return (
+    <>
+      {messages.map((msg, idx) => {
+        const prev = messages[idx - 1];
+        const currentDay = new Date(msg.createdAt).toDateString();
+        const prevDay = prev ? new Date(prev.createdAt).toDateString() : null;
+        const showDateDivider = currentDay !== prevDay;
+
+        return (
+          <div key={msg.clientMsgId || msg.id}>
+            {showDateDivider && (
+              <div className="my-4 flex items-center justify-center">
+                <span
+                  className={`text-[11px] font-medium ${
+                    hasCustomWallpaper
+                      ? 'px-2.5 py-0.5 rounded-lg bg-white/80 dark:bg-[#0F172A]/80 border border-slate-200/70 dark:border-slate-800/70 text-slate-600 dark:text-slate-300'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {formatDateDivider(msg.createdAt)}
+                </span>
+              </div>
+            )}
+            <MessageBubble
+              message={msg}
+              isOwn={msg.senderId === currentUserId}
+              isGroup={isGroup}
+              currentUserId={currentUserId}
+              highlightQuery={highlightQuery}
+              onReply={onReply}
+              onForward={onForward}
+              onEdit={onEdit}
+              onDeleteForMe={onDeleteForMe}
+              onDeleteForEveryone={onDeleteForEveryone}
+              onToggleReaction={onToggleReaction}
+              onToggleStar={onToggleStar}
+              onTogglePin={onTogglePin}
+              onVotePoll={onVotePoll}
+              onStartDmWithUser={onStartDmWithUser}
+              onJumpToMessage={onJumpToMessage}
+              onReportMessage={onReportMessage}
+              onOpenMobileSheet={onOpenMobileSheet}
+            />
+          </div>
+        );
+      })}
+    </>
+  );
+});
+
 export function ChatThread({
   conversation,
   messages,
@@ -145,12 +243,22 @@ export function ChatThread({
   onUnblockContact,
   onReportMessage,
 }: ChatThreadProps) {
+  // Local zero-lag composer buffer (debounced to App/localStorage so typing never re-renders the full app)
+  const [composerText, setComposerText] = useState(draftText);
+  const draftDebounceRef = useRef<number | null>(null);
+  const lastSyncedDraftRef = useRef<string>(draftText);
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+
   const [replyTarget, setReplyTarget] = useState<MessageDTO | null>(null);
   const [editingMessage, setEditingMessage] = useState<MessageDTO | null>(null);
   const [editText, setEditText] = useState('');
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState('');
   const [activePinIndex, setActivePinIndex] = useState(0);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mobileActionMessage, setMobileActionMessage] = useState<MessageDTO | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
 
   // Phase 2 composer overlays & upload/recording states
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
@@ -187,6 +295,8 @@ export function ChatThread({
   const prevConvIdRef = useRef<number>(conversation.id);
   const prevLastMsgKeyRef = useRef<string | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
+  const resizeRafRef = useRef<number | null>(null);
+  const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   const isGroup = conversation.type === 'group';
   const activeWallpaper = resolveThreadWallpaper(
@@ -204,9 +314,16 @@ export function ChatThread({
     mediaStreamRef.current = null;
   }
 
-  // Cleanup recorder on unmount
+  // Cleanup recorder & pending timers on unmount
   useEffect(() => {
     return () => {
+      if (draftDebounceRef.current) {
+        window.clearTimeout(draftDebounceRef.current);
+        draftDebounceRef.current = null;
+      }
+      if (resizeRafRef.current) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+      }
       discardRecordingRef.current = true;
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         recorderRef.current.stop();
@@ -215,18 +332,15 @@ export function ChatThread({
     };
   }, []);
 
-  // Auto-resize composer textarea cleanly and collapse back to 1 line after sending
-  useEffect(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const nextHeight = Math.min(Math.max(el.scrollHeight, 44), 144);
-    el.style.height = `${nextHeight}px`;
-  }, [draftText, editText, editingMessage, conversation.id]);
-
-  // Reset contextual composer states on conversation switch
+  // Sync local composer buffer when switching conversations
   useEffect(() => {
     if (prevConvIdRef.current !== conversation.id) {
+      if (draftDebounceRef.current) {
+        window.clearTimeout(draftDebounceRef.current);
+        draftDebounceRef.current = null;
+      }
+      setComposerText(draftText);
+      lastSyncedDraftRef.current = draftText;
       setReplyTarget(null);
       setEditingMessage(null);
       setEditText('');
@@ -235,12 +349,68 @@ export function ChatThread({
       setActivePinIndex(0);
       setAttachMenuOpen(false);
       setStickerPickerOpen(false);
+      setMobileMenuOpen(false);
+      setMobileActionMessage(null);
       setComposerError(null);
+      setShowScrollDown(false);
       prevConvIdRef.current = conversation.id;
       prevLastMsgKeyRef.current = null;
       isNearBottomRef.current = true;
     }
-  }, [conversation.id]);
+  }, [conversation.id, draftText]);
+
+  // If parent loads an initial saved server draft while composer is empty & untouched, apply it
+  useEffect(() => {
+    if (draftText !== lastSyncedDraftRef.current) {
+      if (draftText === '' && composerText === '') {
+        lastSyncedDraftRef.current = '';
+      } else if (!composerText && draftText) {
+        setComposerText(draftText);
+        lastSyncedDraftRef.current = draftText;
+      }
+    }
+  }, [draftText, composerText]);
+
+  const updateComposerText = useCallback((nextText: string) => {
+    setComposerText(nextText);
+    if (draftDebounceRef.current) {
+      window.clearTimeout(draftDebounceRef.current);
+    }
+    draftDebounceRef.current = window.setTimeout(() => {
+      draftDebounceRef.current = null;
+      lastSyncedDraftRef.current = nextText;
+      onDraftChangeRef.current(nextText);
+    }, 360);
+  }, []);
+
+  const flushDraftNow = useCallback(() => {
+    if (draftDebounceRef.current) {
+      window.clearTimeout(draftDebounceRef.current);
+      draftDebounceRef.current = null;
+      lastSyncedDraftRef.current = composerText;
+      onDraftChangeRef.current(composerText);
+    }
+  }, [composerText]);
+
+  // Smooth rAF textarea auto-resize without synchronous layout thrashing
+  const activeInputValue = editingMessage ? editText : composerText;
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    if (resizeRafRef.current) {
+      window.cancelAnimationFrame(resizeRafRef.current);
+    }
+    resizeRafRef.current = window.requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      if (!activeInputValue) {
+        if (el.style.height !== '44px') el.style.height = '44px';
+        return;
+      }
+      el.style.height = '44px';
+      const nextHeight = Math.min(Math.max(el.scrollHeight, 44), 136);
+      el.style.height = `${nextHeight}px`;
+    });
+  }, [activeInputValue, conversation.id]);
 
   // Smart scroll to bottom: instant on thread open, smooth on new message (only if own message or near bottom)
   useEffect(() => {
@@ -260,41 +430,50 @@ export function ChatThread({
     }
   }, [messages, conversation.id, currentUser.id]);
 
-  function handleFeedScroll() {
+  const handleFeedScroll = useCallback(() => {
     const el = feedRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     isNearBottomRef.current = distanceFromBottom < 160;
-  }
+    const shouldShow = distanceFromBottom > 280;
+    setShowScrollDown((prev) => (prev === shouldShow ? prev : shouldShow));
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    setShowScrollDown(false);
+    isNearBottomRef.current = true;
+  }, []);
 
   const pinnedList = conversation.pinnedMessages ?? [];
   const activePinned = pinnedList[activePinIndex % Math.max(pinnedList.length, 1)] ?? null;
 
-  const displayedMessages = threadSearchQuery.trim()
-    ? messages.filter(
-        (m) =>
-          !m.deletedForEveryoneAt &&
-          (m.body.toLowerCase().includes(threadSearchQuery.trim().toLowerCase()) ||
-            (m.poll?.question.toLowerCase().includes(threadSearchQuery.trim().toLowerCase()) ??
-              false)),
-      )
-    : messages;
+  const displayedMessages = useMemo(() => {
+    const q = threadSearchQuery.trim().toLowerCase();
+    if (!q) return messages;
+    return messages.filter(
+      (m) =>
+        !m.deletedForEveryoneAt &&
+        (m.body.toLowerCase().includes(q) ||
+          (m.poll?.question.toLowerCase().includes(q) ?? false)),
+    );
+  }, [messages, threadSearchQuery]);
 
   // @mention candidate matching (active in group conversations)
   const mentionMatch =
-    isGroup && !editingMessage ? draftText.match(/(?:^|\s)@([a-zA-Z0-9_.-]{0,24})$/) : null;
+    isGroup && !editingMessage ? composerText.match(/(?:^|\s)@([a-zA-Z0-9_.-]{0,24})$/) : null;
   const mentionQuery = mentionMatch ? mentionMatch[1].toLowerCase() : null;
-  const mentionCandidates =
-    mentionQuery !== null
-      ? conversation.members
-          .filter((m) => m.userId !== currentUser.id)
-          .filter(
-            (m) =>
-              (m.username && m.username.toLowerCase().includes(mentionQuery)) ||
-              m.displayName.toLowerCase().includes(mentionQuery),
-          )
-          .slice(0, 5)
-      : [];
+  const mentionCandidates = useMemo(() => {
+    if (mentionQuery === null) return [];
+    return conversation.members
+      .filter((m) => m.userId !== currentUser.id)
+      .filter(
+        (m) =>
+          (m.username && m.username.toLowerCase().includes(mentionQuery)) ||
+          m.displayName.toLowerCase().includes(mentionQuery),
+      )
+      .slice(0, 5);
+  }, [mentionQuery, conversation.members, currentUser.id]);
 
   useEffect(() => {
     setMentionIndex(0);
@@ -302,8 +481,8 @@ export function ChatThread({
 
   function insertMention(member: ConversationSummaryDTO['members'][number]) {
     const handle = member.username || member.displayName.replace(/\s+/g, '_').toLowerCase();
-    const replaced = draftText.replace(/@([a-zA-Z0-9_.-]{0,24})$/, `@${handle} `);
-    onDraftChange(replaced);
+    const replaced = composerText.replace(/@([a-zA-Z0-9_.-]{0,24})$/, `@${handle} `);
+    updateComposerText(replaced);
     composerRef.current?.focus();
   }
 
@@ -316,12 +495,29 @@ export function ChatThread({
     return Array.from(found);
   }
 
-  function jumpToMessage(msgId: number) {
+  const jumpToMessage = useCallback((msgId: number) => {
     const el = document.getElementById(`msg-${msgId}`);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }
+  }, []);
+
+  const handleReplyFromBubble = useCallback((target: MessageDTO) => {
+    setEditingMessage(null);
+    setReplyTarget(target);
+    composerRef.current?.focus();
+  }, []);
+
+  const handleEditFromBubble = useCallback((target: MessageDTO) => {
+    setReplyTarget(null);
+    setEditingMessage(target);
+    setEditText(target.body);
+    composerRef.current?.focus();
+  }, []);
+
+  const handleOpenMobileSheet = useCallback((msg: MessageDTO) => {
+    setMobileActionMessage(msg);
+  }, []);
 
   async function handleFileSelected(file: File | undefined, forceDocument = false) {
     if (!file) return;
@@ -370,7 +566,15 @@ export function ChatThread({
               ? 'audio'
               : 'file';
 
-      const caption = draftText.trim();
+      const caption = composerText.trim();
+      if (caption) {
+        if (draftDebounceRef.current) {
+          window.clearTimeout(draftDebounceRef.current);
+          draftDebounceRef.current = null;
+        }
+        setComposerText('');
+        lastSyncedDraftRef.current = '';
+      }
       onSendRichMessage({
         type: msgType,
         body: caption,
@@ -530,8 +734,14 @@ export function ChatThread({
       return;
     }
 
-    const trimmed = draftText.trim();
+    const trimmed = composerText.trim();
     if (!trimmed) return;
+    if (draftDebounceRef.current) {
+      window.clearTimeout(draftDebounceRef.current);
+      draftDebounceRef.current = null;
+    }
+    setComposerText('');
+    lastSyncedDraftRef.current = '';
     const mentions = extractMentionsFromBody(trimmed);
     onSendMessage(trimmed, replyTarget, mentions);
     setReplyTarget(null);
@@ -560,8 +770,13 @@ export function ChatThread({
     }
 
     if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSubmit();
+      // On mobile touch keyboards, Enter inserts newline naturally unless on desktop
+      const isCoarsePointer =
+        typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+      if (!isCoarsePointer) {
+        e.preventDefault();
+        handleSubmit();
+      }
     } else if (e.key === 'Escape') {
       if (editingMessage) {
         setEditingMessage(null);
@@ -571,7 +786,32 @@ export function ChatThread({
       } else {
         setAttachMenuOpen(false);
         setStickerPickerOpen(false);
+        setMobileMenuOpen(false);
       }
+    }
+  }
+
+  // Left-edge swipe-right back gesture on mobile touchscreens
+  function handleTouchStart(e: React.TouchEvent<HTMLElement>) {
+    if (e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    if (touch.clientX <= 28) {
+      swipeStartRef.current = { x: touch.clientX, y: touch.clientY, time: Date.now() };
+    } else {
+      swipeStartRef.current = null;
+    }
+  }
+
+  function handleTouchEnd(e: React.TouchEvent<HTMLElement>) {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || e.changedTouches.length !== 1) return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = Math.abs(touch.clientY - start.y);
+    const dt = Date.now() - start.time;
+    if (dx > 72 && dy < 55 && dt < 450) {
+      onBackMobile();
     }
   }
 
@@ -601,8 +841,15 @@ export function ChatThread({
     subtitle = formatLastSeen(conversation.otherUser?.lastSeenAt ?? '');
   }
 
+  const mobileSheetIsOwn = mobileActionMessage?.senderId === currentUser.id;
+  const mobileSheetIsDeleted = Boolean(mobileActionMessage?.deletedForEveryoneAt);
+
   return (
-    <section className="flex-1 min-w-0 h-full flex flex-col bg-[#F8FAFC] dark:bg-[#090E1A]">
+    <section
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
+      className="relative flex-1 min-w-0 h-full flex flex-col bg-[#F8FAFC] dark:bg-[#090E1A] animate-pulse-thread lg:animate-none"
+    >
       {/* Hidden File Inputs */}
       <input
         ref={photoVideoInputRef}
@@ -626,12 +873,12 @@ export function ChatThread({
       />
 
       {/* Thread Header */}
-      <header className="h-16 px-3 sm:px-5 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="pt-safe min-h-[56px] sm:h-16 px-2.5 sm:px-5 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md border-b border-slate-200/90 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0 z-20">
+        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBackMobile}
-            className="lg:hidden min-h-[44px] min-w-[44px] -ml-1.5 rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            className="lg:hidden min-h-[44px] min-w-[44px] -ml-1 rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition-transform cursor-pointer shrink-0"
             aria-label="Back to chats"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -640,7 +887,7 @@ export function ChatThread({
           <button
             type="button"
             onClick={onToggleInfoDrawer}
-            className="flex items-center gap-3 min-w-0 text-left hover:opacity-90 transition-opacity cursor-pointer"
+            className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 text-left hover:opacity-90 active:opacity-80 transition-opacity cursor-pointer py-1"
           >
             <Avatar
               name={conversation.title}
@@ -650,10 +897,18 @@ export function ChatThread({
               isSelfNotes={conversation.type === 'self'}
               isGroup={isGroup}
             />
-            <div className="min-w-0">
-              <h2 className="font-display font-semibold text-[15px] text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                {conversation.title}
-              </h2>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <h2 className="font-display font-semibold text-[15px] text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                  {conversation.title}
+                </h2>
+                {conversation.type === 'dm' && isE2eeActive && (
+                  <Lock
+                    className="sm:hidden w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0"
+                    aria-label="End-to-end encrypted"
+                  />
+                )}
+              </div>
               <p
                 className={`text-xs truncate tabular-nums flex items-center gap-1.5 ${
                   isTypingOther
@@ -678,12 +933,12 @@ export function ChatThread({
           </button>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="relative flex items-center gap-0.5 sm:gap-1 shrink-0">
           {conversation.type === 'dm' && isE2eeActive && onOpenSafetyNumber && (
             <button
               type="button"
               onClick={onOpenSafetyNumber}
-              className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 transition-colors cursor-pointer"
+              className="hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl items-center justify-center text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 transition-colors cursor-pointer"
               aria-label="Verify end-to-end encryption safety number"
               title="End-to-end encrypted · Verify safety number"
             >
@@ -696,29 +951,31 @@ export function ChatThread({
                 type="button"
                 disabled={Boolean(conversation.isBlockedByMe || conversation.isBlockedByOther)}
                 onClick={() => onStartCall(conversation.id, 'voice')}
-                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                className="min-h-[44px] min-w-[44px] sm:min-h-[40px] sm:min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300 active:scale-95 transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                 aria-label={isGroup ? 'Start group voice call' : 'Start voice call'}
                 title={isGroup ? 'Group voice call' : 'Voice call'}
               >
-                <Phone className="w-4 h-4" />
+                <Phone className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
               </button>
               <button
                 type="button"
                 disabled={Boolean(conversation.isBlockedByMe || conversation.isBlockedByOther)}
                 onClick={() => onStartCall(conversation.id, 'video')}
-                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                className="min-h-[44px] min-w-[44px] sm:min-h-[40px] sm:min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300 active:scale-95 transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                 aria-label={isGroup ? 'Start group video call' : 'Start video call'}
                 title={isGroup ? 'Group video call' : 'Video call'}
               >
-                <Video className="w-4 h-4" />
+                <Video className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
               </button>
             </>
           )}
+
+          {/* Desktop inline secondary actions */}
           {onOpenWallpaperPicker && (
             <button
               type="button"
               onClick={onOpenWallpaperPicker}
-              className={`min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+              className={`hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl items-center justify-center transition-colors cursor-pointer ${
                 hasCustomWallpaper
                   ? 'text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15'
                   : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -735,7 +992,7 @@ export function ChatThread({
               setThreadSearchOpen((v) => !v);
               if (threadSearchOpen) setThreadSearchQuery('');
             }}
-            className={`min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+            className={`hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl items-center justify-center transition-colors cursor-pointer ${
               threadSearchOpen
                 ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
                 : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -748,7 +1005,7 @@ export function ChatThread({
           <button
             type="button"
             onClick={onToggleInfoDrawer}
-            className={`min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+            className={`hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl items-center justify-center transition-colors cursor-pointer ${
               infoDrawerOpen
                 ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
                 : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -758,12 +1015,83 @@ export function ChatThread({
           >
             <Info className="w-4 h-4" />
           </button>
+
+          {/* Clean Mobile Overflow Menu (keeps contact name uncluttered on phones) */}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="sm:hidden min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition-transform cursor-pointer"
+            aria-label="More chat options"
+          >
+            <MoreVertical className="w-[18px] h-[18px]" />
+          </button>
+
+          {mobileMenuOpen && (
+            <>
+              <div
+                className="sm:hidden fixed inset-0 z-20"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-hidden="true"
+              />
+              <div className="sm:hidden absolute right-0 top-12 z-30 w-56 py-1.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-2xl text-sm text-slate-700 dark:text-slate-200 animate-pulse-fade">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setThreadSearchOpen((v) => !v);
+                    if (threadSearchOpen) setThreadSearchQuery('');
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-3 cursor-pointer"
+                >
+                  <Search className="w-4 h-4 text-slate-400" />
+                  <span>Search in chat</span>
+                </button>
+                {onOpenWallpaperPicker && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenWallpaperPicker();
+                    }}
+                    className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-3 cursor-pointer"
+                  >
+                    <Palette className="w-4 h-4 text-slate-400" />
+                    <span>Chat wallpaper</span>
+                  </button>
+                )}
+                {conversation.type === 'dm' && isE2eeActive && onOpenSafetyNumber && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenSafetyNumber();
+                    }}
+                    className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-3 text-emerald-600 dark:text-emerald-400 cursor-pointer"
+                  >
+                    <Lock className="w-4 h-4" />
+                    <span>Verify encryption</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onToggleInfoDrawer();
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-3 cursor-pointer"
+                >
+                  <Info className="w-4 h-4 text-slate-400" />
+                  <span>{isGroup ? 'Group info & members' : 'Contact info'}</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 
       {/* Live Active Call Join Banner */}
       {activeCallInThread && (
-        <div className="px-4 py-2.5 bg-emerald-50 dark:bg-emerald-500/10 border-b border-emerald-200 dark:border-emerald-500/30 flex items-center justify-between gap-3">
+        <div className="px-4 py-2.5 bg-emerald-50 dark:bg-emerald-500/10 border-b border-emerald-200 dark:border-emerald-500/30 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <PhoneCall className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <div className="min-w-0">
@@ -780,7 +1108,7 @@ export function ChatThread({
           <button
             type="button"
             onClick={() => onJoinCall(activeCallInThread)}
-            className="min-h-[34px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium shrink-0 cursor-pointer transition-colors"
+            className="min-h-[36px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-medium shrink-0 cursor-pointer transition-all"
           >
             Join call
           </button>
@@ -789,7 +1117,7 @@ export function ChatThread({
 
       {/* In-Thread Search Bar */}
       {threadSearchOpen && (
-        <div className="px-4 py-2.5 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
+        <div className="px-4 py-2 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 shrink-0 animate-pulse-fade">
           <Search className="w-4 h-4 text-slate-400 shrink-0" />
           <input
             type="text"
@@ -797,7 +1125,7 @@ export function ChatThread({
             value={threadSearchQuery}
             onChange={(e) => setThreadSearchQuery(e.target.value)}
             placeholder="Find messages or polls in this chat…"
-            className="flex-1 bg-transparent text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-slate-400 focus:outline-none"
+            className="flex-1 bg-transparent text-base sm:text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-slate-400 focus:outline-none"
           />
           {threadSearchQuery && (
             <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
@@ -810,7 +1138,7 @@ export function ChatThread({
               setThreadSearchOpen(false);
               setThreadSearchQuery('');
             }}
-            className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
             aria-label="Close thread search"
           >
             <X className="w-4 h-4" />
@@ -820,7 +1148,7 @@ export function ChatThread({
 
       {/* Pinned Message Banner */}
       {activePinned && (
-        <div className="px-4 py-2 bg-white/95 dark:bg-[#111827]/95 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+        <div className="px-4 py-2 bg-white/95 dark:bg-[#111827]/95 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -847,7 +1175,7 @@ export function ChatThread({
           <button
             type="button"
             onClick={() => onTogglePin(activePinned.id)}
-            className="text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 px-2 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+            className="text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 px-2.5 py-1.5 rounded-lg cursor-pointer whitespace-nowrap"
           >
             Unpin
           </button>
@@ -856,7 +1184,7 @@ export function ChatThread({
 
       {/* Offline / Queue Recovery Banner */}
       {(!socketConnected || queuedCount > 0) && (
-        <div className="px-4 py-2 bg-amber-50 dark:bg-amber-500/10 border-b border-amber-200 dark:border-amber-500/30 flex items-center justify-center gap-2 text-xs text-amber-800 dark:text-amber-300">
+        <div className="px-4 py-2 bg-amber-50 dark:bg-amber-500/10 border-b border-amber-200 dark:border-amber-500/30 flex items-center justify-center gap-2 text-xs text-amber-800 dark:text-amber-300 shrink-0">
           <WifiOff className="w-3.5 h-3.5 shrink-0" />
           <span>
             {!socketConnected
@@ -867,116 +1195,98 @@ export function ChatThread({
       )}
 
       {/* Messages Feed */}
-      <div
-        ref={feedRef}
-        onScroll={handleFeedScroll}
-        className={`flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-2.5 transition-colors duration-200 ${activeWallpaper.className}`}
-      >
-        {hasMoreHistory && !threadSearchQuery && (
-          <div className="flex justify-center pb-2">
-            <button
-              type="button"
-              onClick={onLoadEarlier}
-              className="px-3.5 py-1.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
-            >
-              Load earlier messages
-            </button>
-          </div>
-        )}
-
-        {loadingMessages ? (
-          <div className="space-y-4 py-6">
-            {[1, 2, 3].map((i) => (
-              <div
-                key={i}
-                className={`flex ${i % 2 === 0 ? 'justify-end' : 'justify-start'} animate-pulse`}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={feedRef}
+          onScroll={handleFeedScroll}
+          className={`pulse-scroll flex-1 overflow-y-auto px-3 sm:px-6 py-4 sm:py-5 space-y-2 ${activeWallpaper.className}`}
+        >
+          {hasMoreHistory && !threadSearchQuery && (
+            <div className="flex justify-center pb-2">
+              <button
+                type="button"
+                onClick={onLoadEarlier}
+                className="min-h-[36px] px-4 py-1.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 active:scale-95 transition-transform cursor-pointer"
               >
-                <div className="h-14 w-56 rounded-2xl bg-slate-200/80 dark:bg-slate-800/80" />
-              </div>
-            ))}
-          </div>
-        ) : displayedMessages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
-            <Avatar
-              name={conversation.title}
-              src={conversation.avatarUrl}
-              size="lg"
-              isSelfNotes={conversation.type === 'self'}
-              isGroup={isGroup}
-            />
-            <h3 className="mt-4 font-display text-base font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-              {threadSearchQuery ? 'No matching messages' : conversation.title}
-            </h3>
-            <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-xs leading-relaxed">
-              {threadSearchQuery
-                ? `No messages in this thread matched "${threadSearchQuery}".`
-                : conversation.type === 'self'
-                  ? 'Keep quick notes, files, photos, voice memos, and checklists synced across devices.'
-                  : isGroup
-                    ? 'Share photos, documents, voice notes, polls, and @mentions with the group.'
-                    : 'Send a message, photo, voice note, poll, or location below.'}
-            </p>
-          </div>
-        ) : (
-          displayedMessages.map((msg, idx) => {
-            const prev = displayedMessages[idx - 1];
-            const currentDay = new Date(msg.createdAt).toDateString();
-            const prevDay = prev ? new Date(prev.createdAt).toDateString() : null;
-            const showDateDivider = currentDay !== prevDay;
+                Load earlier messages
+              </button>
+            </div>
+          )}
 
-            return (
-              <div key={msg.clientMsgId || msg.id}>
-                {showDateDivider && (
-                  <div className="my-4 flex items-center justify-center">
-                    <span
-                      className={`text-[11px] font-medium ${
-                        hasCustomWallpaper
-                          ? 'px-2.5 py-0.5 rounded-lg bg-white/75 dark:bg-[#0F172A]/75 backdrop-blur-sm border border-slate-200/70 dark:border-slate-800/70 text-slate-600 dark:text-slate-300'
-                          : 'text-slate-400 dark:text-slate-500'
-                      }`}
-                    >
-                      {formatDateDivider(msg.createdAt)}
-                    </span>
-                  </div>
-                )}
-                <MessageBubble
-                  message={msg}
-                  isOwn={msg.senderId === currentUser.id}
-                  isGroup={isGroup}
-                  currentUserId={currentUser.id}
-                  highlightQuery={threadSearchQuery}
-                  onReply={(target) => {
-                    setEditingMessage(null);
-                    setReplyTarget(target);
-                    composerRef.current?.focus();
-                  }}
-                  onForward={onForwardMessage}
-                  onEdit={(target) => {
-                    setReplyTarget(null);
-                    setEditingMessage(target);
-                    setEditText(target.body);
-                    composerRef.current?.focus();
-                  }}
-                  onDeleteForMe={onDeleteForMe}
-                  onDeleteForEveryone={onDeleteForEveryone}
-                  onToggleReaction={onToggleReaction}
-                  onToggleStar={onToggleStar}
-                  onTogglePin={onTogglePin}
-                  onVotePoll={onVotePoll}
-                  onStartDmWithUser={onStartDmWithUser}
-                  onJumpToMessage={jumpToMessage}
-                  onReportMessage={onReportMessage}
-                />
-              </div>
-            );
-          })
+          {loadingMessages ? (
+            <div className="space-y-4 py-6">
+              {[1, 2, 3].map((i) => (
+                <div
+                  key={i}
+                  className={`flex ${i % 2 === 0 ? 'justify-end' : 'justify-start'} animate-pulse`}
+                >
+                  <div className="h-14 w-56 rounded-2xl bg-slate-200/80 dark:bg-slate-800/80" />
+                </div>
+              ))}
+            </div>
+          ) : displayedMessages.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
+              <Avatar
+                name={conversation.title}
+                src={conversation.avatarUrl}
+                size="lg"
+                isSelfNotes={conversation.type === 'self'}
+                isGroup={isGroup}
+              />
+              <h3 className="mt-4 font-display text-base font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                {threadSearchQuery ? 'No matching messages' : conversation.title}
+              </h3>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-xs leading-relaxed">
+                {threadSearchQuery
+                  ? `No messages in this thread matched "${threadSearchQuery}".`
+                  : conversation.type === 'self'
+                    ? 'Keep quick notes, files, photos, voice memos, and checklists synced across devices.'
+                    : isGroup
+                      ? 'Share photos, documents, voice notes, polls, and @mentions with the group.'
+                      : 'Send a message, photo, voice note, poll, or location below.'}
+              </p>
+            </div>
+          ) : (
+            <MessageFeedList
+              messages={displayedMessages}
+              currentUserId={currentUser.id}
+              isGroup={isGroup}
+              hasCustomWallpaper={hasCustomWallpaper}
+              highlightQuery={threadSearchQuery}
+              onReply={handleReplyFromBubble}
+              onForward={onForwardMessage}
+              onEdit={handleEditFromBubble}
+              onDeleteForMe={onDeleteForMe}
+              onDeleteForEveryone={onDeleteForEveryone}
+              onToggleReaction={onToggleReaction}
+              onToggleStar={onToggleStar}
+              onTogglePin={onTogglePin}
+              onVotePoll={onVotePoll}
+              onStartDmWithUser={onStartDmWithUser}
+              onJumpToMessage={jumpToMessage}
+              onReportMessage={onReportMessage}
+              onOpenMobileSheet={handleOpenMobileSheet}
+            />
+          )}
+          <div ref={bottomRef} />
+        </div>
+
+        {/* Floating Scroll-to-Latest Button */}
+        {showScrollDown && (
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            aria-label="Scroll to latest messages"
+            className="absolute right-4 bottom-4 z-10 w-10 h-10 rounded-full bg-white/95 dark:bg-[#1E293B]/95 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 shadow-lg flex items-center justify-center active:scale-90 transition-transform animate-pulse-fade cursor-pointer"
+          >
+            <ArrowDown className="w-4 h-4" />
+          </button>
         )}
-        <div ref={bottomRef} />
       </div>
 
       {/* Upload Progress Bar */}
       {uploadState && (
-        <div className="px-4 py-2.5 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+        <div className="px-4 py-2.5 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 space-y-1.5 shrink-0">
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="font-medium text-slate-700 dark:text-slate-200 truncate">
               Uploading {uploadState.fileName}
@@ -997,12 +1307,12 @@ export function ChatThread({
 
       {/* Composer Error Notice */}
       {composerError && (
-        <div className="px-4 py-2 bg-rose-50 dark:bg-rose-500/10 border-t border-rose-200 dark:border-rose-500/30 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+        <div className="px-4 py-2 bg-rose-50 dark:bg-rose-500/10 border-t border-rose-200 dark:border-rose-500/30 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300 shrink-0">
           <span>{composerError}</span>
           <button
             type="button"
             onClick={() => setComposerError(null)}
-            className="p-1 text-rose-500 hover:text-rose-700 cursor-pointer"
+            className="p-1.5 text-rose-500 hover:text-rose-700 cursor-pointer"
             aria-label="Dismiss error"
           >
             <X className="w-3.5 h-3.5" />
@@ -1012,7 +1322,7 @@ export function ChatThread({
 
       {/* Contextual Reply / Edit Bar */}
       {(replyTarget || editingMessage) && (
-        <div className="px-4 py-2.5 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+        <div className="px-4 py-2 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 animate-pulse-fade">
           <div className="flex items-center gap-2.5 min-w-0">
             {editingMessage ? (
               <Pencil className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
@@ -1041,7 +1351,7 @@ export function ChatThread({
               setEditingMessage(null);
               setEditText('');
             }}
-            className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            className="min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
             aria-label="Cancel reply or edit"
           >
             <X className="w-4 h-4" />
@@ -1050,10 +1360,10 @@ export function ChatThread({
       )}
 
       {/* Composer / Voice Recorder */}
-      <div className="relative px-3 sm:px-5 py-3 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 shrink-0">
+      <div className="relative px-2.5 sm:px-5 pt-2.5 pb-[max(0.65rem,var(--safe-bottom))] bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md border-t border-slate-200/90 dark:border-slate-800 shrink-0">
         {/* @mention Autocomplete Popover */}
         {mentionCandidates.length > 0 && (
-          <div className="absolute bottom-full left-4 right-4 sm:left-5 sm:right-auto sm:w-72 mb-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-xl overflow-hidden z-30">
+          <div className="absolute bottom-full left-3 right-3 sm:left-5 sm:right-auto sm:w-72 mb-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-xl overflow-hidden z-30 animate-pulse-fade">
             <div className="px-3 py-1.5 text-[11px] font-medium text-slate-400 border-b border-slate-100 dark:border-slate-800">
               Mention a member
             </div>
@@ -1062,7 +1372,7 @@ export function ChatThread({
                 key={member.userId}
                 type="button"
                 onClick={() => insertMention(member)}
-                className={`w-full px-3 py-2 flex items-center gap-2.5 text-left text-xs cursor-pointer ${
+                className={`w-full min-h-[44px] px-3 py-2 flex items-center gap-2.5 text-left text-xs cursor-pointer ${
                   idx === mentionIndex % mentionCandidates.length
                     ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
                     : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
@@ -1092,7 +1402,7 @@ export function ChatThread({
               <button
                 type="button"
                 onClick={() => onUnblockContact(conversation.otherUser!.id)}
-                className="min-h-[36px] px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium shrink-0 cursor-pointer"
+                className="min-h-[40px] px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs font-medium shrink-0 cursor-pointer transition-transform"
               >
                 Unblock
               </button>
@@ -1118,7 +1428,7 @@ export function ChatThread({
               <button
                 type="button"
                 onClick={() => finishVoiceRecording(true)}
-                className="min-h-[38px] px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
+                className="min-h-[40px] px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
                 aria-label="Cancel voice recording"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -1127,7 +1437,7 @@ export function ChatThread({
               <button
                 type="button"
                 onClick={() => finishVoiceRecording(false)}
-                className="min-h-[38px] px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[40px] px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-transform"
                 aria-label="Send voice note"
               >
                 <SendHorizontal className="w-3.5 h-3.5" />
@@ -1146,7 +1456,7 @@ export function ChatThread({
                     setStickerPickerOpen(false);
                   }}
                   disabled={Boolean(uploadState)}
-                  className={`min-h-[44px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                  className={`min-h-[44px] min-w-[42px] rounded-xl flex items-center justify-center transition-all active:scale-95 cursor-pointer disabled:opacity-40 ${
                     attachMenuOpen
                       ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
                       : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1154,7 +1464,7 @@ export function ChatThread({
                   aria-label="Attach media, file, poll, location, or contact"
                   title="Attach"
                 >
-                  <Paperclip className="w-4 h-4" />
+                  <Paperclip className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
                 </button>
 
                 <button
@@ -1163,7 +1473,7 @@ export function ChatThread({
                     setStickerPickerOpen((v) => !v);
                     setAttachMenuOpen(false);
                   }}
-                  className={`min-h-[44px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                  className={`min-h-[44px] min-w-[42px] rounded-xl flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
                     stickerPickerOpen
                       ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
                       : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1171,7 +1481,7 @@ export function ChatThread({
                   aria-label="Stickers and GIFs"
                   title="Stickers & GIFs"
                 >
-                  <Smile className="w-4 h-4" />
+                  <Smile className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
                 </button>
 
                 <AttachmentMenu
@@ -1195,15 +1505,16 @@ export function ChatThread({
             <textarea
               ref={composerRef}
               rows={1}
-              value={editingMessage ? editText : draftText}
+              value={activeInputValue}
               onChange={(e) => {
                 if (editingMessage) {
                   setEditText(e.target.value);
                 } else {
-                  onDraftChange(e.target.value);
+                  updateComposerText(e.target.value);
                   onTypingActivity();
                 }
               }}
+              onBlur={flushDraftNow}
               onKeyDown={handleKeyDown}
               placeholder={
                 editingMessage
@@ -1212,34 +1523,198 @@ export function ChatThread({
                     ? 'Message group… type @ to mention'
                     : 'Write a message…'
               }
-              className="flex-1 max-h-36 min-h-[44px] px-3.5 py-2.5 rounded-xl bg-slate-100/80 dark:bg-[#090E1A] border border-transparent focus:border-indigo-500 focus:bg-white dark:focus:bg-[#090E1A] text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-slate-400 resize-none focus:outline-none leading-relaxed"
+              className="flex-1 max-h-[136px] min-h-[44px] px-3.5 py-2.5 rounded-2xl bg-slate-100/90 dark:bg-[#090E1A] border border-transparent focus:border-indigo-500 focus:bg-white dark:focus:bg-[#090E1A] text-base sm:text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-slate-400 resize-none focus:outline-none leading-[1.45]"
             />
 
-            {!editingMessage && !draftText.trim() ? (
+            {!editingMessage && !composerText.trim() ? (
               <button
                 type="button"
                 onClick={startVoiceRecording}
                 disabled={Boolean(uploadState)}
-                className="min-h-[44px] min-w-[44px] px-3.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-indigo-600 hover:text-white dark:hover:bg-indigo-500 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors shrink-0 cursor-pointer disabled:opacity-40"
+                className="min-h-[44px] min-w-[44px] rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-indigo-600 hover:text-white dark:hover:bg-indigo-500 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-all active:scale-95 shrink-0 cursor-pointer disabled:opacity-40"
                 aria-label="Record voice note"
                 title="Record voice note"
               >
-                <Mic className="w-4 h-4" />
+                <Mic className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
               </button>
             ) : (
               <button
                 type="submit"
-                disabled={editingMessage ? !editText.trim() : !draftText.trim()}
-                className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 disabled:opacity-40 text-white text-sm font-medium flex items-center justify-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                disabled={editingMessage ? !editText.trim() : !composerText.trim()}
+                className="min-h-[44px] min-w-[44px] sm:px-4 rounded-2xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 disabled:opacity-40 text-white text-sm font-medium flex items-center justify-center gap-1.5 transition-all active:scale-95 shrink-0 cursor-pointer disabled:cursor-not-allowed"
                 aria-label={editingMessage ? 'Save edited message' : 'Send message'}
               >
-                <SendHorizontal className="w-4 h-4" />
+                <SendHorizontal className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
                 <span className="hidden sm:inline">{editingMessage ? 'Save' : 'Send'}</span>
               </button>
             )}
           </form>
         )}
       </div>
+
+      {/* Native Mobile Bottom Action Sheet for Tapped Message */}
+      {mobileActionMessage && (
+        <div className="fixed inset-0 z-50 flex flex-col justify-end">
+          <div
+            className="absolute inset-0 bg-slate-950/50 backdrop-blur-[2px] animate-pulse-fade"
+            onClick={() => setMobileActionMessage(null)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 w-full max-w-lg mx-auto rounded-t-3xl bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 shadow-2xl pb-[max(1rem,var(--safe-bottom))] animate-pulse-sheet">
+            <div className="w-10 h-1.5 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mt-3 mb-2" />
+
+            {/* Message Preview */}
+            <div className="px-5 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <p className="text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                {mobileActionMessage.senderName}
+              </p>
+              <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-300 truncate">
+                {mobileSheetIsDeleted
+                  ? 'This message was deleted'
+                  : formatMessagePreview(mobileActionMessage.type, mobileActionMessage.body)}
+              </p>
+            </div>
+
+            {/* Quick Reaction Bar */}
+            {!mobileSheetIsDeleted && (
+              <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 grid grid-cols-6 gap-1">
+                {QUICK_REACTIONS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => {
+                      onToggleReaction(mobileActionMessage.id, emoji);
+                      setMobileActionMessage(null);
+                    }}
+                    className="h-12 rounded-2xl bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-90 text-2xl flex items-center justify-center transition-transform cursor-pointer"
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Action Rows */}
+            <div className="py-1.5 divide-y divide-slate-100/70 dark:divide-slate-800/70">
+              {!mobileSheetIsDeleted && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleReplyFromBubble(mobileActionMessage);
+                      setMobileActionMessage(null);
+                    }}
+                    className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-slate-800 dark:text-slate-100 active:bg-slate-100 dark:active:bg-slate-800 cursor-pointer"
+                  >
+                    <CornerUpLeft className="w-4 h-4 text-slate-500" />
+                    <span>Reply</span>
+                  </button>
+                  {mobileActionMessage.type === 'text' && mobileActionMessage.body && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(mobileActionMessage.body).catch(() => {});
+                        setMobileActionMessage(null);
+                      }}
+                      className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-slate-800 dark:text-slate-100 active:bg-slate-100 dark:active:bg-slate-800 cursor-pointer"
+                    >
+                      <Copy className="w-4 h-4 text-slate-500" />
+                      <span>Copy text</span>
+                    </button>
+                  )}
+                  {mobileActionMessage.type !== 'poll' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onForwardMessage(mobileActionMessage);
+                        setMobileActionMessage(null);
+                      }}
+                      className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-slate-800 dark:text-slate-100 active:bg-slate-100 dark:active:bg-slate-800 cursor-pointer"
+                    >
+                      <Forward className="w-4 h-4 text-slate-500" />
+                      <span>Forward</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleStar(mobileActionMessage.id);
+                      setMobileActionMessage(null);
+                    }}
+                    className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-slate-800 dark:text-slate-100 active:bg-slate-100 dark:active:bg-slate-800 cursor-pointer"
+                  >
+                    <Star className="w-4 h-4 text-slate-500" />
+                    <span>{mobileActionMessage.isStarred ? 'Unstar message' : 'Star message'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onTogglePin(mobileActionMessage.id);
+                      setMobileActionMessage(null);
+                    }}
+                    className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-slate-800 dark:text-slate-100 active:bg-slate-100 dark:active:bg-slate-800 cursor-pointer"
+                  >
+                    <Pin className="w-4 h-4 text-slate-500" />
+                    <span>{mobileActionMessage.isPinned ? 'Unpin from chat' : 'Pin to chat'}</span>
+                  </button>
+                  {mobileSheetIsOwn &&
+                    mobileActionMessage.type === 'text' &&
+                    !mobileActionMessage.encrypted && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleEditFromBubble(mobileActionMessage);
+                          setMobileActionMessage(null);
+                        }}
+                        className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-slate-800 dark:text-slate-100 active:bg-slate-100 dark:active:bg-slate-800 cursor-pointer"
+                      >
+                        <Pencil className="w-4 h-4 text-slate-500" />
+                        <span>Edit message</span>
+                      </button>
+                    )}
+                </>
+              )}
+              {!mobileSheetIsOwn && !mobileSheetIsDeleted && onReportMessage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReportMessage(mobileActionMessage);
+                    setMobileActionMessage(null);
+                  }}
+                  className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-amber-700 dark:text-amber-300 active:bg-amber-50 dark:active:bg-amber-500/10 cursor-pointer"
+                >
+                  <Flag className="w-4 h-4" />
+                  <span>Report message</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteForMe(mobileActionMessage);
+                  setMobileActionMessage(null);
+                }}
+                className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-medium text-rose-600 dark:text-rose-400 active:bg-rose-50 dark:active:bg-rose-500/10 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Delete for me</span>
+              </button>
+              {mobileSheetIsOwn && !mobileSheetIsDeleted && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteForEveryone(mobileActionMessage);
+                    setMobileActionMessage(null);
+                  }}
+                  className="w-full min-h-[48px] px-5 flex items-center gap-3.5 text-sm font-semibold text-rose-600 dark:text-rose-400 active:bg-rose-50 dark:active:bg-rose-500/10 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Delete for everyone</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Phase 2 Composer Modals */}
       <PollBuilderModal

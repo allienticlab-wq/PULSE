@@ -562,7 +562,7 @@ export function SettingsView({
   }
 
   return (
-    <div className="flex-1 h-full overflow-y-auto bg-[#F8FAFC] dark:bg-[#090E1A] p-4 sm:p-8 pb-24 lg:pb-8">
+    <div className="pulse-scroll flex-1 h-full overflow-y-auto bg-[#F8FAFC] dark:bg-[#090E1A] px-4 pt-[max(1rem,var(--safe-top))] sm:p-8 pb-[calc(5.5rem+var(--safe-bottom))] lg:pb-8 animate-pulse-fade">
       <div className="max-w-4xl mx-auto">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-200 dark:border-slate-800">
           <div>

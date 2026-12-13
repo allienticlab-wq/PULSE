@@ -7,16 +7,51 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --app-height: 100dvh;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
 @layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    width: 100%;
+    overscroll-behavior: none;
+  }
+
   html {
     font-family: var(--font-sans);
-    scroll-behavior: smooth;
-    overscroll-behavior-y: none;
     -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
   }
 
   body {
-    overscroll-behavior-y: none;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+  }
+
+  button,
+  a,
+  [role='button'],
+  input,
+  textarea,
+  select {
+    touch-action: manipulation;
+  }
+
+  /* Prevent iOS Safari auto-zoom on focused form controls */
+  @media (max-width: 639px) {
+    input:not([type='checkbox']):not([type='radio']):not([type='range']),
+    textarea,
+    select {
+      font-size: 16px;
+    }
   }
 
   h1, h2, h3, h4, .font-display {
@@ -33,27 +68,118 @@
   }
 }
 
-/* Crisp minimal scrollbars for chat threads and sidebar */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Native-grade momentum scrolling & paint containment */
+.pulse-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
+.pulse-scroll-x {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.pulse-scroll-x::-webkit-scrollbar {
+  display: none;
 }
 
-::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.35);
-  border-radius: 9999px;
+.pulse-msg-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
 }
 
-.dark ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.4);
+.pulse-row-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.6);
+/* Safe-area spacing helpers for notched & gesture-bar mobile devices */
+.pt-safe {
+  padding-top: var(--safe-top);
+}
+.pb-safe {
+  padding-bottom: var(--safe-bottom);
+}
+.pb-mobile-nav {
+  padding-bottom: calc(4rem + var(--safe-bottom));
+}
+
+/* Compositor-only (transform / opacity) micro-transitions */
+@keyframes pulseSlideInRight {
+  from {
+    opacity: 0.65;
+    transform: translate3d(20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pulseSheetUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pulseFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-pulse-thread {
+  animation: pulseSlideInRight 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-pulse-sheet {
+  animation: pulseSheetUp 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-pulse-fade {
+  animation: pulseFadeIn 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-thread,
+  .animate-pulse-sheet,
+  .animate-pulse-fade {
+    animation: none;
+  }
+}
+
+/* Crisp minimal scrollbars for desktop chat threads and sidebar */
+@media (pointer: fine) {
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.35);
+    border-radius: 9999px;
+  }
+
+  .dark ::-webkit-scrollbar-thumb {
+    background: rgba(100, 116, 139, 0.4);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 116, 139, 0.6);
+  }
 }
 
 /* ==========================================================================

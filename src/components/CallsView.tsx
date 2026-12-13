@@ -60,9 +60,9 @@ export function CallsView({
   ).length;
 
   return (
-    <div className="flex-1 min-w-0 h-full bg-[#F8FAFC] dark:bg-[#090E1A] flex flex-col overflow-hidden pb-16 lg:pb-0">
+    <div className="flex-1 min-w-0 h-full bg-[#F8FAFC] dark:bg-[#090E1A] flex flex-col overflow-hidden pb-mobile-nav lg:pb-0 animate-pulse-fade">
       {/* Header */}
-      <header className="px-5 sm:px-8 pt-6 pb-4 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 shrink-0">
+      <header className="pt-[max(1.25rem,var(--safe-top))] px-4 sm:px-8 pb-4 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 shrink-0">
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">

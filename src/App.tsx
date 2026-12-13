@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CircleDashed,
@@ -48,7 +48,6 @@ import { AuthGate } from './components/AuthGate.tsx';
 import { Avatar } from './components/Avatar.tsx';
 import { InboxPane } from './components/InboxPane.tsx';
 import { ChatThread, type RichMessagePayload } from './components/ChatThread.tsx';
-import { ContactDrawer } from './components/ContactDrawer.tsx';
 import { NewChatModal } from './components/NewChatModal.tsx';
 import { ForwardModal } from './components/ForwardModal.tsx';
 import {
@@ -56,20 +55,43 @@ import {
   CreateGroupModal,
   JoinInviteModal,
 } from './components/GroupModals.tsx';
-import { CallsView } from './components/CallsView.tsx';
 import { ActiveCallStudio, IncomingCallModal } from './components/CallOverlay.tsx';
-import { UpdatesView } from './components/UpdatesView.tsx';
-import { SettingsView } from './components/SettingsView.tsx';
 import {
   AppLockScreen,
   ReportContactModal,
   SafetyNumberModal,
 } from './components/SecurityOverlays.tsx';
-import { WallpaperPickerModal } from './components/WallpaperPicker.tsx';
-import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { detectClientPlatform } from './lib/usePWAInstall.ts';
 import { DEFAULT_WALLPAPER_ID, getWallpaperById } from './lib/wallpapers.ts';
+
+// Code-split secondary views and drawers for faster initial load on mobile & web
+const ContactDrawer = lazy(() =>
+  import('./components/ContactDrawer.tsx').then((m) => ({ default: m.ContactDrawer })),
+);
+const CallsView = lazy(() =>
+  import('./components/CallsView.tsx').then((m) => ({ default: m.CallsView })),
+);
+const UpdatesView = lazy(() =>
+  import('./components/UpdatesView.tsx').then((m) => ({ default: m.UpdatesView })),
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView.tsx').then((m) => ({ default: m.SettingsView })),
+);
+const WallpaperPickerModal = lazy(() =>
+  import('./components/WallpaperPicker.tsx').then((m) => ({ default: m.WallpaperPickerModal })),
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard.tsx').then((m) => ({ default: m.AdminDashboard })),
+);
+
+function TabLoadingFallback() {
+  return (
+    <div className="flex-1 h-full flex items-center justify-center bg-[#F8FAFC] dark:bg-[#090E1A]">
+      <div className="w-7 h-7 rounded-full border-2 border-indigo-600/25 border-t-indigo-600 dark:border-indigo-400/25 dark:border-t-indigo-400 animate-spin" />
+    </div>
+  );
+}
 
 type NavTab = 'chats' | 'status' | 'calls' | 'settings' | 'admin';
 
@@ -186,9 +208,34 @@ export default function App() {
     applyTheme(theme);
   }, [theme]);
 
-  const toggleTheme = () => {
+  // Sync root height with visualViewport so mobile virtual keyboards keep header & composer pinned cleanly
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let rafId: number | null = null;
+    const syncHeight = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const h = window.visualViewport?.height ?? window.innerHeight;
+        document.documentElement.style.setProperty('--app-height', `${Math.round(h)}px`);
+      });
+    };
+    syncHeight();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', syncHeight);
+    window.addEventListener('resize', syncHeight, { passive: true });
+    window.addEventListener('orientationchange', syncHeight, { passive: true });
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      vv?.removeEventListener('resize', syncHeight);
+      window.removeEventListener('resize', syncHeight);
+      window.removeEventListener('orientationchange', syncHeight);
+    };
+  }, []);
+
+  const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  };
+  }, []);
 
   const fetchConversations = useCallback(async () => {
     try {
@@ -1634,10 +1681,29 @@ export default function App() {
     setActiveTab('chats');
   }
 
+  const handleSelectConversation = useCallback((id: number) => {
+    setActiveConvId(id);
+    setInfoDrawerOpen(false);
+  }, []);
+
+  const handleOpenNewChat = useCallback(() => setNewChatOpen(true), []);
+  const handleOpenNewGroup = useCallback(() => {
+    setCreateGroupCommunityId(null);
+    setCreateGroupOpen(true);
+  }, []);
+  const handleOpenCommunities = useCallback(() => {
+    fetchCommunities();
+    setCommunitiesOpen(true);
+  }, [fetchCommunities]);
+  const handleOpenJoinInvite = useCallback(() => {
+    setInitialInviteCode(undefined);
+    setJoinInviteOpen(true);
+  }, []);
+
   // Loading gate
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#090E1A] flex items-center justify-center">
+      <div className="h-[var(--app-height)] bg-[#F8FAFC] dark:bg-[#090E1A] flex items-center justify-center">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white font-display font-bold flex items-center justify-center">
             P
@@ -1709,7 +1775,7 @@ export default function App() {
   const mobileShowingThread = activeTab === 'chats' && activeConvId !== null;
 
   return (
-    <div className="h-[100dvh] w-full overflow-hidden bg-[#F8FAFC] dark:bg-[#090E1A] text-[#0F172A] dark:text-[#F8FAFC] flex flex-col lg:flex-row">
+    <div className="h-[var(--app-height)] w-full overflow-hidden bg-[#F8FAFC] dark:bg-[#090E1A] text-[#0F172A] dark:text-[#F8FAFC] flex flex-col lg:flex-row">
       {/* Desktop Left Navigation Rail */}
       <nav
         aria-label="Primary navigation"
@@ -1854,7 +1920,7 @@ export default function App() {
             <div
               className={`${
                 mobileShowingThread ? 'hidden lg:flex' : 'flex'
-              } w-full lg:w-auto h-full pb-16 lg:pb-0`}
+              } w-full lg:w-auto h-full pb-mobile-nav lg:pb-0`}
             >
               <InboxPane
                 conversations={conversations}
@@ -1863,23 +1929,11 @@ export default function App() {
                 currentUserId={profile.id}
                 typingByConversation={typingByConv}
                 localDrafts={localDrafts}
-                onSelectConversation={(id) => {
-                  setActiveConvId(id);
-                  setInfoDrawerOpen(false);
-                }}
-                onOpenNewChat={() => setNewChatOpen(true)}
-                onOpenNewGroup={() => {
-                  setCreateGroupCommunityId(null);
-                  setCreateGroupOpen(true);
-                }}
-                onOpenCommunities={() => {
-                  fetchCommunities();
-                  setCommunitiesOpen(true);
-                }}
-                onOpenJoinInvite={() => {
-                  setInitialInviteCode(undefined);
-                  setJoinInviteOpen(true);
-                }}
+                onSelectConversation={handleSelectConversation}
+                onOpenNewChat={handleOpenNewChat}
+                onOpenNewGroup={handleOpenNewGroup}
+                onOpenCommunities={handleOpenCommunities}
+                onOpenJoinInvite={handleOpenJoinInvite}
                 onTogglePinConversation={handleTogglePinConversation}
                 androidDownloadUrl={appConfig?.androidDownloadUrl}
                 androidMinVersion={appConfig?.androidMinVersion}
@@ -1950,44 +2004,51 @@ export default function App() {
                   />
 
                   {infoDrawerOpen && (
-                    <div className="fixed inset-0 z-40 lg:static lg:inset-auto flex justify-end bg-slate-950/40 lg:bg-transparent">
-                      <ContactDrawer
-                        conversation={activeConversation}
-                        messages={activeMessages}
-                        currentUserId={profile.id}
-                        isE2eeActive={activeConvE2eeReady}
-                        onClose={() => setInfoDrawerOpen(false)}
-                        onTogglePinConversation={handleTogglePinConversation}
-                        onToggleMuteConversation={handleToggleMuteConversation}
-                        onJumpToMessage={(msgId) => {
-                          setInfoDrawerOpen(false);
-                          document
-                            .getElementById(`msg-${msgId}`)
-                            ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                        }}
-                        onConversationUpdated={fetchConversations}
-                        onLeftGroup={(leftId) => {
-                          setInfoDrawerOpen(false);
-                          if (activeConvId === leftId) setActiveConvId(null);
-                          fetchConversations();
-                          showToast('Left group.');
-                        }}
-                        onStartDmWithUser={handleStartDmChat}
-                        onOpenSafetyNumber={() => setSafetyModalOpen(true)}
-                        defaultWallpaper={profile.chatWallpaper ?? DEFAULT_WALLPAPER_ID}
-                        onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
-                        onChangeDisappearingTtl={handleChangeDisappearingTtl}
-                        onToggleBlockUser={handleToggleBlockUser}
-                        onOpenReportModal={() =>
-                          setReportTarget({
-                            targetUserId: activeConversation.otherUser?.id ?? null,
-                            conversationId: activeConversation.id,
-                            contactName: activeConversation.title,
-                            messageId: null,
-                            messagePreview: null,
-                          })
-                        }
-                      />
+                    <div
+                      className="fixed inset-0 z-40 lg:static lg:inset-auto flex justify-end bg-slate-950/45 lg:bg-transparent animate-pulse-fade lg:animate-none"
+                      onClick={(e) => {
+                        if (e.target === e.currentTarget) setInfoDrawerOpen(false);
+                      }}
+                    >
+                      <Suspense fallback={<TabLoadingFallback />}>
+                        <ContactDrawer
+                          conversation={activeConversation}
+                          messages={activeMessages}
+                          currentUserId={profile.id}
+                          isE2eeActive={activeConvE2eeReady}
+                          onClose={() => setInfoDrawerOpen(false)}
+                          onTogglePinConversation={handleTogglePinConversation}
+                          onToggleMuteConversation={handleToggleMuteConversation}
+                          onJumpToMessage={(msgId) => {
+                            setInfoDrawerOpen(false);
+                            document
+                              .getElementById(`msg-${msgId}`)
+                              ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          }}
+                          onConversationUpdated={fetchConversations}
+                          onLeftGroup={(leftId) => {
+                            setInfoDrawerOpen(false);
+                            if (activeConvId === leftId) setActiveConvId(null);
+                            fetchConversations();
+                            showToast('Left group.');
+                          }}
+                          onStartDmWithUser={handleStartDmChat}
+                          onOpenSafetyNumber={() => setSafetyModalOpen(true)}
+                          defaultWallpaper={profile.chatWallpaper ?? DEFAULT_WALLPAPER_ID}
+                          onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
+                          onChangeDisappearingTtl={handleChangeDisappearingTtl}
+                          onToggleBlockUser={handleToggleBlockUser}
+                          onOpenReportModal={() =>
+                            setReportTarget({
+                              targetUserId: activeConversation.otherUser?.id ?? null,
+                              conversationId: activeConversation.id,
+                              contactName: activeConversation.title,
+                              messageId: null,
+                              messagePreview: null,
+                            })
+                          }
+                        />
+                      </Suspense>
                     </div>
                   )}
                 </>
@@ -2029,62 +2090,70 @@ export default function App() {
         )}
 
         {activeTab === 'status' && (
-          <UpdatesView
-            currentUser={profile}
-            myStories={myStories}
-            contactStatusGroups={contactStatusGroups}
-            channels={channels}
-            loading={loadingUpdates}
-            onRefreshStatus={fetchStatusFeed}
-            onRefreshChannels={fetchChannels}
-            onShowToast={showToast}
-          />
+          <Suspense fallback={<TabLoadingFallback />}>
+            <UpdatesView
+              currentUser={profile}
+              myStories={myStories}
+              contactStatusGroups={contactStatusGroups}
+              channels={channels}
+              loading={loadingUpdates}
+              onRefreshStatus={fetchStatusFeed}
+              onRefreshChannels={fetchChannels}
+              onShowToast={showToast}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'calls' && (
-          <CallsView
-            callHistory={callHistory}
-            activeCalls={activeCalls.filter((c) => activeCallSession?.call.id !== c.id)}
-            conversations={conversations}
-            loading={loadingCalls}
-            onStartCall={handleStartCall}
-            onJoinCall={(c) => handleJoinCall(c)}
-            onOpenConversation={(convId) => {
-              setActiveTab('chats');
-              setActiveConvId(convId);
-            }}
-          />
+          <Suspense fallback={<TabLoadingFallback />}>
+            <CallsView
+              callHistory={callHistory}
+              activeCalls={activeCalls.filter((c) => activeCallSession?.call.id !== c.id)}
+              conversations={conversations}
+              loading={loadingCalls}
+              onStartCall={handleStartCall}
+              onJoinCall={(c) => handleJoinCall(c)}
+              onOpenConversation={(convId) => {
+                setActiveTab('chats');
+                setActiveConvId(convId);
+              }}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'settings' && (
-          <SettingsView
-            user={profile}
-            theme={theme}
-            appConfig={appConfig}
-            localFingerprint={localKeyPair?.fingerprint}
-            conversations={conversations}
-            messagesByConv={messagesByConv}
-            onToggleTheme={toggleTheme}
-            onProfileUpdated={setProfile}
-            onSignOut={handleSignOut}
-            onOpenConversation={(convId) => {
-              setActiveTab('chats');
-              setActiveConvId(convId);
-            }}
-            onLockAppNow={() => setIsAppLocked(true)}
-            onUnblockContact={(uid) => handleToggleBlockUser(uid, true)}
-            onShowToast={showToast}
-          />
+          <Suspense fallback={<TabLoadingFallback />}>
+            <SettingsView
+              user={profile}
+              theme={theme}
+              appConfig={appConfig}
+              localFingerprint={localKeyPair?.fingerprint}
+              conversations={conversations}
+              messagesByConv={messagesByConv}
+              onToggleTheme={toggleTheme}
+              onProfileUpdated={setProfile}
+              onSignOut={handleSignOut}
+              onOpenConversation={(convId) => {
+                setActiveTab('chats');
+                setActiveConvId(convId);
+              }}
+              onLockAppNow={() => setIsAppLocked(true)}
+              onUnblockContact={(uid) => handleToggleBlockUser(uid, true)}
+              onShowToast={showToast}
+            />
+          </Suspense>
         )}
         {activeTab === 'admin' && profile.role === 'admin' && (
-          <AdminDashboard
-            currentUser={profile}
-            liveReportsVersion={liveReportsVersion}
-            onOpenReportsCountChange={setOpenReportsCount}
-            onMaintenanceNoticeChanged={setMaintenanceNotice}
-            onAppConfigChanged={setAppConfig}
-            onShowToast={showToast}
-          />
+          <Suspense fallback={<TabLoadingFallback />}>
+            <AdminDashboard
+              currentUser={profile}
+              liveReportsVersion={liveReportsVersion}
+              onOpenReportsCountChange={setOpenReportsCount}
+              onMaintenanceNoticeChanged={setMaintenanceNotice}
+              onAppConfigChanged={setAppConfig}
+              onShowToast={showToast}
+            />
+          </Suspense>
         )}
         </div>
       </div>
@@ -2093,7 +2162,7 @@ export default function App() {
       {!mobileShowingThread && (
         <nav
           aria-label="Mobile navigation"
-          className={`lg:hidden fixed bottom-0 left-0 right-0 z-30 h-16 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid items-center ${
+          className={`lg:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[64px] pb-safe bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md border-t border-slate-200/90 dark:border-slate-800 shadow-[0_-1px_12px_rgba(15,23,42,0.05)] grid items-center ${
             profile.role === 'admin' ? 'grid-cols-5' : 'grid-cols-4'
           }`}
         >
@@ -2115,17 +2184,21 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                className={`relative min-h-[56px] py-1.5 flex flex-col items-center justify-center gap-0.5 transition-all active:scale-95 cursor-pointer ${
                   isActive
                     ? 'text-indigo-600 dark:text-indigo-400'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                <div className="relative">
-                  <Icon className="w-5 h-5" />
+                <div
+                  className={`relative px-3.5 py-1 rounded-full transition-colors ${
+                    isActive ? 'bg-indigo-100/80 dark:bg-indigo-500/20' : ''
+                  }`}
+                >
+                  <Icon className="w-[20px] h-[20px]" />
                   {tab.badge > 0 && (
                     <span
-                      className={`absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-white text-[10px] font-mono tabular-nums flex items-center justify-center ${
+                      className={`absolute -top-0.5 right-1 min-w-[16px] h-4 px-1 rounded-full text-white text-[10px] font-mono tabular-nums flex items-center justify-center ${
                         tab.id === 'admin' ? 'bg-rose-600' : 'bg-indigo-600'
                       }`}
                     >
@@ -2133,7 +2206,9 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                <span className="text-[11px] font-medium tracking-tight">{tab.label}</span>
+                <span className={`text-[11px] tracking-tight ${isActive ? 'font-semibold' : 'font-medium'}`}>
+                  {tab.label}
+                </span>
               </button>
             );
           })}
@@ -2306,18 +2381,20 @@ export default function App() {
       )}
 
       {/* Chat Wallpaper Picker Modal */}
-      {activeConversation && (
-        <WallpaperPickerModal
-          open={wallpaperModalOpen}
-          conversationTitle={activeConversation.title}
-          currentThreadWallpaper={activeConversation.chatWallpaper ?? null}
-          defaultWallpaper={profile.chatWallpaper ?? DEFAULT_WALLPAPER_ID}
-          onClose={() => setWallpaperModalOpen(false)}
-          onApplyForThread={(wallpaperId) =>
-            handleSetThreadWallpaper(activeConversation.id, wallpaperId)
-          }
-          onApplyForAll={(wallpaperId) => handleSetDefaultWallpaper(wallpaperId)}
-        />
+      {activeConversation && wallpaperModalOpen && (
+        <Suspense fallback={null}>
+          <WallpaperPickerModal
+            open={wallpaperModalOpen}
+            conversationTitle={activeConversation.title}
+            currentThreadWallpaper={activeConversation.chatWallpaper ?? null}
+            defaultWallpaper={profile.chatWallpaper ?? DEFAULT_WALLPAPER_ID}
+            onClose={() => setWallpaperModalOpen(false)}
+            onApplyForThread={(wallpaperId) =>
+              handleSetThreadWallpaper(activeConversation.id, wallpaperId)
+            }
+            onApplyForAll={(wallpaperId) => handleSetDefaultWallpaper(wallpaperId)}
+          />
+        </Suspense>
       )}
 
       {isAppLocked && profile && (

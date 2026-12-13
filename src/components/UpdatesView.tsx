@@ -562,7 +562,7 @@ export function UpdatesView({
       <aside
         className={`${
           mobileShowingFeed ? 'hidden lg:flex' : 'flex'
-        } w-full lg:w-[370px] xl:w-[400px] shrink-0 h-full bg-white dark:bg-[#111827] border-r border-slate-200 dark:border-slate-800 flex-col pb-16 lg:pb-0`}
+        } w-full lg:w-[370px] xl:w-[400px] shrink-0 h-full bg-white dark:bg-[#111827] border-r border-slate-200 dark:border-slate-800 flex-col pb-mobile-nav lg:pb-0 animate-pulse-fade`}
       >
         {/* Header */}
         <header className="px-5 pt-5 pb-4 border-b border-slate-200 dark:border-slate-800 shrink-0">

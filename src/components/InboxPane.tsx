@@ -1,5 +1,17 @@
-import { useEffect, useState } from 'react';
-import { BellOff, Layers, Link2, Lock, Pin, Plus, Search, Timer, Users, X } from 'lucide-react';
+import { memo, useEffect, useMemo, useState } from 'react';
+import {
+  BellOff,
+  Layers,
+  Link2,
+  Lock,
+  MoreVertical,
+  Pin,
+  Plus,
+  Search,
+  Timer,
+  Users,
+  X,
+} from 'lucide-react';
 import type { ConversationSummaryDTO, SearchMessageHitDTO } from '../shared/types.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { formatConversationDate, formatMessagePreview } from '../lib/offlineQueue.ts';
@@ -26,7 +38,7 @@ interface InboxPaneProps {
   androidMinVersion?: string;
 }
 
-export function InboxPane({
+export const InboxPane = memo(function InboxPane({
   conversations,
   loading,
   activeConversationId,
@@ -46,6 +58,7 @@ export function InboxPane({
   const [filter, setFilter] = useState<InboxFilter>('all');
   const [messageHits, setMessageHits] = useState<SearchMessageHitDTO[]>([]);
   const [searchingMessages, setSearchingMessages] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Debounced global message search across PostgreSQL conversations
   useEffect(() => {
@@ -76,26 +89,31 @@ export function InboxPane({
     };
   }, [searchQuery]);
 
-  const filteredConversations = conversations.filter((conv) => {
-    if (filter === 'unread' && conv.unreadCount === 0) return false;
-    if (filter === 'groups' && conv.type !== 'group') return false;
-    if (filter === 'pinned' && !conv.pinnedAt) return false;
+  const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      conv.title.toLowerCase().includes(q) ||
-      (conv.description?.toLowerCase().includes(q) ?? false) ||
-      (conv.otherUser?.username?.toLowerCase().includes(q) ?? false) ||
-      (conv.lastMessage?.body.toLowerCase().includes(q) ?? false)
-    );
-  });
+    return conversations.filter((conv) => {
+      if (filter === 'unread' && conv.unreadCount === 0) return false;
+      if (filter === 'groups' && conv.type !== 'group') return false;
+      if (filter === 'pinned' && !conv.pinnedAt) return false;
+      if (!q) return true;
+      return (
+        conv.title.toLowerCase().includes(q) ||
+        (conv.description?.toLowerCase().includes(q) ?? false) ||
+        (conv.otherUser?.username?.toLowerCase().includes(q) ?? false) ||
+        (conv.lastMessage?.body.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [conversations, filter, searchQuery]);
 
-  const unreadTotal = conversations.reduce((sum, c) => sum + c.unreadCount, 0);
+  const unreadTotal = useMemo(
+    () => conversations.reduce((sum, c) => sum + c.unreadCount, 0),
+    [conversations],
+  );
 
   return (
     <aside className="w-full lg:w-[340px] xl:w-[360px] shrink-0 h-full bg-white dark:bg-[#111827] border-r border-slate-200 dark:border-slate-800 flex flex-col">
       {/* Header */}
-      <div className="px-4 pt-4 pb-3 flex items-center justify-between gap-2">
+      <div className="pt-[max(1rem,var(--safe-top))] px-4 pb-3 flex items-center justify-between gap-2 shrink-0">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h1 className="font-display text-xl font-bold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
@@ -112,11 +130,13 @@ export function InboxPane({
             {unreadTotal > 0 ? ` · ${unreadTotal} unread` : ''}
           </p>
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+
+        <div className="relative flex items-center gap-1 shrink-0">
+          {/* Desktop inline secondary triggers */}
           <button
             type="button"
             onClick={onOpenCommunities}
-            className="min-h-[38px] min-w-[38px] rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-center transition-colors cursor-pointer"
+            className="hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 items-center justify-center transition-colors cursor-pointer"
             title="Communities"
             aria-label="Open communities"
           >
@@ -125,7 +145,7 @@ export function InboxPane({
           <button
             type="button"
             onClick={onOpenJoinInvite}
-            className="min-h-[38px] min-w-[38px] rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-center transition-colors cursor-pointer"
+            className="hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 items-center justify-center transition-colors cursor-pointer"
             title="Join group via invite link"
             aria-label="Join group via invite link"
           >
@@ -134,39 +154,96 @@ export function InboxPane({
           <button
             type="button"
             onClick={onOpenNewGroup}
-            className="min-h-[38px] min-w-[38px] rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-center transition-colors cursor-pointer"
+            className="hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 items-center justify-center transition-colors cursor-pointer"
             title="New group"
             aria-label="Create new group"
           >
             <Users className="w-4 h-4" />
           </button>
+
+          {/* Primary New Chat CTA */}
           <button
             type="button"
             onClick={onOpenNewChat}
-            className="min-h-[38px] px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[42px] sm:min-h-[38px] px-3.5 sm:px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 active:scale-95 text-white text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>New</span>
           </button>
+
+          {/* Clean Mobile More Menu for Groups/Communities/Invite */}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="sm:hidden min-h-[42px] min-w-[42px] rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 flex items-center justify-center transition-transform cursor-pointer"
+            aria-label="Groups and communities"
+          >
+            <MoreVertical className="w-[18px] h-[18px]" />
+          </button>
+
+          {mobileMenuOpen && (
+            <>
+              <div
+                className="sm:hidden fixed inset-0 z-20"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-hidden="true"
+              />
+              <div className="sm:hidden absolute right-0 top-12 z-30 w-52 py-1.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-2xl text-sm text-slate-700 dark:text-slate-200 animate-pulse-fade">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onOpenNewGroup();
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-3 cursor-pointer"
+                >
+                  <Users className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <span>New group</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onOpenCommunities();
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-3 cursor-pointer"
+                >
+                  <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <span>Communities</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onOpenJoinInvite();
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-3 cursor-pointer"
+                >
+                  <Link2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <span>Join via invite</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
 
       {/* Search Input */}
-      <div className="px-4 pb-3">
+      <div className="px-4 pb-3 shrink-0">
         <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search chats, groups, or messages"
-            className="w-full pl-9 pr-8 py-2.5 rounded-xl bg-slate-100/80 dark:bg-[#090E1A] border border-transparent focus:border-indigo-500 focus:bg-white dark:focus:bg-[#090E1A] text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-slate-400 focus:outline-none transition-colors"
+            className="w-full min-h-[44px] sm:min-h-[40px] pl-10 pr-9 py-2 rounded-2xl bg-slate-100/90 dark:bg-[#090E1A] border border-transparent focus:border-indigo-500 focus:bg-white dark:focus:bg-[#090E1A] text-base sm:text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-slate-400 focus:outline-none transition-colors"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
               aria-label="Clear search"
             >
               <X className="w-3.5 h-3.5" />
@@ -188,7 +265,7 @@ export function InboxPane({
               key={tab.id}
               type="button"
               onClick={() => setFilter(tab.id)}
-              className={`min-h-[32px] rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[36px] sm:min-h-[32px] rounded-lg text-xs font-medium transition-colors whitespace-nowrap active:scale-[0.97] cursor-pointer ${
                 filter === tab.id
                   ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-white shadow-xs'
                   : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -201,7 +278,7 @@ export function InboxPane({
       </div>
 
       {/* Scrollable List */}
-      <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+      <div className="pulse-scroll flex-1 overflow-y-auto divide-y divide-slate-100/90 dark:divide-slate-800/70">
         {loading ? (
           <div className="p-4 space-y-3">
             {[1, 2, 3, 4].map((i) => (
@@ -239,14 +316,14 @@ export function InboxPane({
                 <button
                   type="button"
                   onClick={onOpenNewGroup}
-                  className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs font-medium cursor-pointer transition-transform"
                 >
                   Create group
                 </button>
                 <button
                   type="button"
                   onClick={onOpenJoinInvite}
-                  className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
                 >
                   Join invite
                 </button>
@@ -256,7 +333,7 @@ export function InboxPane({
               <button
                 type="button"
                 onClick={onOpenNewChat}
-                className="mt-4 min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer"
+                className="mt-4 min-h-[44px] px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs font-medium cursor-pointer transition-transform"
               >
                 Find people on Pulse
               </button>
@@ -301,10 +378,10 @@ export function InboxPane({
                     onSelectConversation(conv.id);
                   }
                 }}
-                className={`group px-4 py-3.5 flex items-center gap-3 transition-colors cursor-pointer ${
+                className={`pulse-row-item group min-h-[72px] px-4 py-3.5 flex items-center gap-3 transition-colors cursor-pointer ${
                   isActive
-                    ? 'bg-indigo-50/80 dark:bg-indigo-500/12'
-                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    ? 'bg-indigo-50/85 dark:bg-indigo-500/14'
+                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 active:bg-slate-100 dark:active:bg-slate-800/80'
                 }`}
               >
                 <Avatar
@@ -318,7 +395,7 @@ export function InboxPane({
 
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                    <span className="font-display font-semibold text-[15px] sm:text-sm text-[#0F172A] dark:text-[#F8FAFC] truncate">
                       {conv.title}
                     </span>
                     <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
@@ -329,7 +406,7 @@ export function InboxPane({
                   </div>
 
                   <div className="mt-1 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1 min-w-0 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center gap-1 min-w-0 text-[13px] sm:text-xs text-slate-500 dark:text-slate-400">
                       {isTyping ? (
                         <span className="text-indigo-600 dark:text-indigo-400 font-medium truncate">
                           Typing…
@@ -396,7 +473,7 @@ export function InboxPane({
                           e.stopPropagation();
                           onTogglePinConversation(conv.id, Boolean(conv.pinnedAt));
                         }}
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded-md text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-opacity cursor-pointer"
+                        className="hidden sm:inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded-md text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-opacity cursor-pointer"
                         title={conv.pinnedAt ? 'Unpin conversation' : 'Pin conversation'}
                         aria-label={conv.pinnedAt ? 'Unpin conversation' : 'Pin conversation'}
                       >
@@ -428,7 +505,7 @@ export function InboxPane({
                     key={hit.id}
                     type="button"
                     onClick={() => onSelectConversation(hit.conversationId)}
-                    className="w-full text-left p-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+                    className="w-full min-h-[56px] text-left p-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
@@ -450,4 +527,4 @@ export function InboxPane({
       </div>
     </aside>
   );
-}
+});

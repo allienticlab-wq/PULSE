@@ -894,7 +894,7 @@ export function AdminDashboard({
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+      <div className="pulse-scroll flex-1 overflow-y-auto p-4 sm:p-6 pb-[calc(5.5rem+var(--safe-bottom))] lg:pb-6">
         <div className="max-w-6xl mx-auto space-y-6">
           {loading && !stats ? (
             <div className="py-20 text-center text-sm text-slate-500 dark:text-slate-400">
@@ -1822,46 +1822,81 @@ export function AdminDashboard({
                         </label>
                       </div>
 
-                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0B1220] p-3.5 space-y-2.5">
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0B1220] p-4 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                              Native Android Wrapper Ready (Web → APK / AAB)
+                              Easy Google Play Publishing (No Coding Needed)
                             </p>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                              Package <span className="font-mono text-indigo-600 dark:text-indigo-400">in.xperiserv.pulse</span> · Includes WebRTC camera/mic bridge, native file picker, downloads, and QR deep links.
+                              Generate a ready-to-upload Play Store <span className="font-mono">.aab</span> file in 2 minutes using PWABuilder.
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const url = `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/.well-known/assetlinks.json`;
-                              navigator.clipboard?.writeText(url).then(() => {
-                                onShowToast?.('Copied App Links endpoint URL.');
-                              });
-                            }}
-                            className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          <a
+                            href="https://www.pwabuilder.com/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition"
                           >
-                            Copy App Links URL
-                          </button>
+                            <span>Open PWABuilder</span>
+                          </a>
                         </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            {
+                              label: 'Copy Site URL',
+                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}`,
+                            },
+                            {
+                              label: 'Copy Package ID',
+                              value: 'in.xperiserv.pulse',
+                            },
+                            {
+                              label: 'Copy Privacy Policy URL',
+                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/privacy-policy`,
+                            },
+                            {
+                              label: 'Copy Account Deletion URL',
+                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/account-deletion`,
+                            },
+                            {
+                              label: 'Copy Terms URL',
+                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/terms`,
+                            },
+                          ].map((item) => (
+                            <button
+                              key={item.label}
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(item.value).then(() => {
+                                  onShowToast?.(`Copied: ${item.value}`);
+                                });
+                              }}
+                              className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                        </div>
+
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
                           <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
-                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">1. Build APK</span>
+                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">1. Download .aab</span>
                             <p className="mt-0.5 text-slate-500 dark:text-slate-400">
-                              Run the GitHub Actions APK workflow or open <span className="font-mono">/android</span> in Android Studio.
+                              Paste your site URL on PWABuilder → click Android → Download Package.
                             </p>
                           </div>
                           <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
-                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">2. Verify Links</span>
+                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">2. Upload to Play</span>
                             <p className="mt-0.5 text-slate-500 dark:text-slate-400">
-                              Set <span className="font-mono">ANDROID_SHA256_FINGERPRINTS</span> on your server for <span className="font-mono">assetlinks.json</span>.
+                              Upload the <span className="font-mono">.aab</span> in Play Console and paste the 3 policy URLs above.
                             </p>
                           </div>
                           <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
-                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">3. Distribute</span>
+                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">3. Paste Play Link</span>
                             <p className="mt-0.5 text-slate-500 dark:text-slate-400">
-                              Paste your APK or Play Store link above to show a one-tap download button to all users.
+                              Once live, paste your Google Play link in the box above so users install with 1 tap.
                             </p>
                           </div>
                         </div>

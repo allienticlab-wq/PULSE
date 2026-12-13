@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   Check,
   CheckCheck,
   Clock,
+  Copy,
   CornerUpLeft,
   Flag,
   Forward,
@@ -19,7 +20,7 @@ import type { MessageDTO, MessageTickStatus } from '../shared/types.ts';
 import { formatMessagePreview, formatMessageTime } from '../lib/offlineQueue.ts';
 import { RichMessageContent } from './RichMessageContent.tsx';
 
-const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '🙏', '🔥'];
+export const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '🙏', '🔥'];
 
 interface MessageBubbleProps {
   message: MessageDTO;
@@ -39,9 +40,10 @@ interface MessageBubbleProps {
   onStartDmWithUser?: (userId: number) => void;
   onJumpToMessage?: (msgId: number) => void;
   onReportMessage?: (msg: MessageDTO) => void;
+  onOpenMobileSheet?: (msg: MessageDTO) => void;
 }
 
-export function MessageTick({
+export const MessageTick = memo(function MessageTick({
   status,
   isOwnBubble,
 }: {
@@ -81,7 +83,7 @@ export function MessageTick({
       />
     </span>
   );
-}
+});
 
 function renderTextWithMentionsAndSearch(
   text: string,
@@ -131,7 +133,7 @@ function renderTextWithMentionsAndSearch(
   });
 }
 
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message,
   isOwn,
   isGroup,
@@ -149,13 +151,45 @@ export function MessageBubble({
   onStartDmWithUser,
   onJumpToMessage,
   onReportMessage,
+  onOpenMobileSheet,
 }: MessageBubbleProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const isDeleted = Boolean(message.deletedForEveryoneAt);
+  const isOptimistic = message.id < 0;
+  const isRichType = message.type !== 'text';
+
+  const groupedReactions = useMemo(() => {
+    return message.reactions.reduce<
+      Array<{ emoji: string; count: number; reactedByMe: boolean; names: string[] }>
+    >((acc, rx) => {
+      const existing = acc.find((item) => item.emoji === rx.emoji);
+      if (existing) {
+        existing.count += 1;
+        existing.names.push(rx.userName);
+        if (rx.userId === currentUserId) existing.reactedByMe = true;
+      } else {
+        acc.push({
+          emoji: rx.emoji,
+          count: 1,
+          reactedByMe: rx.userId === currentUserId,
+          names: [rx.userName],
+        });
+      }
+      return acc;
+    }, []);
+  }, [message.reactions, currentUserId]);
+
+  const renderedText = useMemo(() => {
+    if (isDeleted || isRichType) return null;
+    return renderTextWithMentionsAndSearch(message.body, isOwn, highlightQuery);
+  }, [isDeleted, isRichType, message.body, isOwn, highlightQuery]);
 
   if (message.type === 'system') {
     return (
-      <div id={`msg-${message.id}`} className="my-2.5 flex items-center justify-center px-4">
+      <div id={`msg-${message.id}`} className="pulse-msg-item my-2.5 flex items-center justify-center px-4">
         <p className="text-xs text-slate-500 dark:text-slate-400 text-center">
           <span className="font-medium text-slate-600 dark:text-slate-300">
             {message.senderName}
@@ -166,50 +200,51 @@ export function MessageBubble({
     );
   }
 
-  const isDeleted = Boolean(message.deletedForEveryoneAt);
-  const isOptimistic = message.id < 0;
-  const isRichType = message.type !== 'text';
+  function handleBubbleClick(e: MouseEvent<HTMLDivElement>) {
+    if (isOptimistic || !onOpenMobileSheet) return;
+    // Only open native mobile sheet on narrow viewports or touch-primary screens
+    const isMobileViewport =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 640 || window.matchMedia('(pointer: coarse)').matches);
+    if (!isMobileViewport) return;
 
-  // Group reactions by emoji
-  const groupedReactions = message.reactions.reduce<
-    Array<{ emoji: string; count: number; reactedByMe: boolean; names: string[] }>
-  >((acc, rx) => {
-    const existing = acc.find((item) => item.emoji === rx.emoji);
-    if (existing) {
-      existing.count += 1;
-      existing.names.push(rx.userName);
-      if (rx.userId === currentUserId) existing.reactedByMe = true;
-    } else {
-      acc.push({
-        emoji: rx.emoji,
-        count: 1,
-        reactedByMe: rx.userId === currentUserId,
-        names: [rx.userName],
-      });
-    }
-    return acc;
-  }, []);
+    // Ignore clicks on interactive controls inside the bubble (buttons, links, video/audio, images)
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, audio, video, input, img')) return;
+    if (window.getSelection()?.toString()) return;
+
+    onOpenMobileSheet(message);
+  }
+
+  function handleCopyText() {
+    if (!message.body) return;
+    navigator.clipboard?.writeText(message.body).catch(() => {});
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
+    setMenuOpen(false);
+  }
 
   return (
     <div
       id={`msg-${message.id}`}
-      className={`group flex flex-col ${isOwn ? 'items-end' : 'items-start'} max-w-full`}
+      className={`pulse-msg-item group flex flex-col ${isOwn ? 'items-end' : 'items-start'} max-w-full`}
       onMouseLeave={() => {
-        setMenuOpen(false);
-        setPickerOpen(false);
+        if (menuOpen) setMenuOpen(false);
+        if (pickerOpen) setPickerOpen(false);
       }}
     >
       <div
-        className={`relative flex items-center gap-1.5 max-w-[88%] sm:max-w-[74%] lg:max-w-[66%] ${
+        className={`relative flex items-center gap-1.5 max-w-[86%] sm:max-w-[74%] lg:max-w-[66%] ${
           isOwn ? 'flex-row-reverse' : 'flex-row'
         }`}
       >
         {/* Main Bubble */}
         <div
-          className={`relative px-3.5 py-2.5 rounded-2xl text-[15px] leading-[1.48] break-words transition-colors ${
+          onClick={handleBubbleClick}
+          className={`relative px-3.5 py-2.5 rounded-2xl text-[15px] leading-[1.46] break-words transition-transform duration-150 active:scale-[0.99] sm:active:scale-100 ${
             isOwn
-              ? 'bg-indigo-600 dark:bg-indigo-500 text-white rounded-br-md'
-              : 'bg-white dark:bg-[#111827] text-[#0F172A] dark:text-[#F8FAFC] border border-slate-200 dark:border-slate-800 rounded-bl-md'
+              ? 'bg-indigo-600 dark:bg-indigo-500 text-white rounded-br-md shadow-xs shadow-indigo-600/10'
+              : 'bg-white dark:bg-[#111827] text-[#0F172A] dark:text-[#F8FAFC] border border-slate-200/90 dark:border-slate-800 rounded-bl-md'
           }`}
         >
           {/* Group Sender Name */}
@@ -271,9 +306,7 @@ export function MessageBubble({
               onStartDmWithUser={onStartDmWithUser}
             />
           ) : (
-            <p className="whitespace-pre-wrap">
-              {renderTextWithMentionsAndSearch(message.body, isOwn, highlightQuery)}
-            </p>
+            <p className="whitespace-pre-wrap">{renderedText}</p>
           )}
 
           {/* Quiet Unboxed Footer Metadata */}
@@ -308,10 +341,10 @@ export function MessageBubble({
           </div>
         </div>
 
-        {/* Hover / Tap Action Bar */}
+        {/* Desktop Hover Action Bar (mobile uses native bottom sheet on tap) */}
         {!isOptimistic && (
           <div
-            className={`relative flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 ${
+            className={`relative hidden sm:flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 ${
               menuOpen || pickerOpen ? 'opacity-100' : ''
             }`}
           >
@@ -358,7 +391,7 @@ export function MessageBubble({
               <div
                 className={`absolute bottom-10 ${
                   isOwn ? 'right-0' : 'left-0'
-                } z-30 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-lg`}
+                } z-30 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-lg animate-pulse-fade`}
               >
                 {QUICK_REACTIONS.map((emoji) => (
                   <button
@@ -381,7 +414,7 @@ export function MessageBubble({
               <div
                 className={`absolute bottom-10 ${
                   isOwn ? 'right-0' : 'left-0'
-                } z-30 w-48 py-1.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-lg text-xs text-slate-700 dark:text-slate-200`}
+                } z-30 w-48 py-1.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-lg text-xs text-slate-700 dark:text-slate-200 animate-pulse-fade`}
               >
                 {!isDeleted && (
                   <>
@@ -396,6 +429,16 @@ export function MessageBubble({
                       <CornerUpLeft className="w-3.5 h-3.5 text-slate-400" />
                       <span>Reply</span>
                     </button>
+                    {message.type === 'text' && message.body && (
+                      <button
+                        type="button"
+                        onClick={handleCopyText}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-slate-400" />
+                        <span>{copied ? 'Copied' : 'Copy text'}</span>
+                      </button>
+                    )}
                     {message.type !== 'poll' && (
                       <button
                         type="button"
@@ -503,7 +546,7 @@ export function MessageBubble({
               type="button"
               title={rx.names.join(', ')}
               onClick={() => onToggleReaction(message.id, rx.emoji)}
-              className={`px-2 py-0.5 rounded-lg text-xs flex items-center gap-1 border transition-colors cursor-pointer ${
+              className={`min-h-[26px] px-2 py-0.5 rounded-lg text-xs flex items-center gap-1 border transition-colors active:scale-95 cursor-pointer ${
                 rx.reactedByMe
                   ? 'bg-indigo-50 dark:bg-indigo-500/20 border-indigo-200 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-200'
                   : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -517,4 +560,4 @@ export function MessageBubble({
       )}
     </div>
   );
-}
+});

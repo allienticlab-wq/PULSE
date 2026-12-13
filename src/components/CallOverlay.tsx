@@ -12,12 +12,14 @@ import {
   Users,
   Video,
   VideoOff,
+  Volume2,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type { CallSessionDTO, IceServerConfigDTO, UserProfile } from '../shared/types.ts';
 import { authFetch } from '../lib/firebase.ts';
-import { getPulseSocket } from '../lib/socket.ts';
+import { connectPulseSocket, getPulseSocket } from '../lib/socket.ts';
 import {
   formatCallTimer,
   PulseWebRTCManager,
@@ -43,17 +45,31 @@ function StreamVideo({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    el.srcObject = stream;
-    if (stream) {
-      el.play().catch(() => {});
-    }
-    const onTrackAdded = () => {
-      el.srcObject = stream;
+
+    const tryPlay = () => {
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      if (stream) {
+        el.play().catch(() => {});
+      }
+    };
+
+    tryPlay();
+
+    const onLoadedMetadata = () => {
       el.play().catch(() => {});
     };
-    stream?.addEventListener('addtrack', onTrackAdded);
+
+    el.addEventListener('loadedmetadata', onLoadedMetadata);
+    stream?.addEventListener('addtrack', tryPlay);
+    const tracks = stream?.getVideoTracks() ?? [];
+    tracks.forEach((t) => t.addEventListener('unmute', tryPlay));
+
     return () => {
-      stream?.removeEventListener('addtrack', onTrackAdded);
+      el.removeEventListener('loadedmetadata', onLoadedMetadata);
+      stream?.removeEventListener('addtrack', tryPlay);
+      tracks.forEach((t) => t.removeEventListener('unmute', tryPlay));
     };
   }, [stream]);
 
@@ -68,26 +84,54 @@ function StreamVideo({
   );
 }
 
-function StreamAudio({ stream }: { stream: MediaStream | null }) {
+function StreamAudio({
+  stream,
+  unlockTick,
+  onAutoplayBlocked,
+}: {
+  stream: MediaStream | null;
+  unlockTick: number;
+  onAutoplayBlocked?: () => void;
+}) {
   const ref = useRef<HTMLAudioElement | null>(null);
+  const onBlockedRef = useRef(onAutoplayBlocked);
+  onBlockedRef.current = onAutoplayBlocked;
 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    el.srcObject = stream;
-    if (stream) {
-      el.volume = 1;
-      el.play().catch(() => {});
-    }
-    const onTrackAdded = () => {
-      el.srcObject = stream;
-      el.play().catch(() => {});
+
+    const tryPlay = () => {
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      if (stream && stream.getAudioTracks().length > 0) {
+        el.volume = 1;
+        el.muted = false;
+        el.play().catch(() => {
+          onBlockedRef.current?.();
+        });
+      }
     };
-    stream?.addEventListener('addtrack', onTrackAdded);
+
+    tryPlay();
+
+    const onAddTrack = (event: MediaStreamTrackEvent) => {
+      if (event.track.kind === 'audio') {
+        event.track.addEventListener('unmute', tryPlay);
+      }
+      tryPlay();
+    };
+
+    stream?.addEventListener('addtrack', onAddTrack);
+    const tracks = stream?.getAudioTracks() ?? [];
+    tracks.forEach((t) => t.addEventListener('unmute', tryPlay));
+
     return () => {
-      stream?.removeEventListener('addtrack', onTrackAdded);
+      stream?.removeEventListener('addtrack', onAddTrack);
+      tracks.forEach((t) => t.removeEventListener('unmute', tryPlay));
     };
-  }, [stream]);
+  }, [stream, unlockTick]);
 
   return <audio ref={ref} autoPlay playsInline className="hidden" />;
 }
@@ -173,6 +217,8 @@ export function ActiveCallStudio({
   const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('good');
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [audioUnlockTick, setAudioUnlockTick] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [ending, setEnding] = useState(false);
 
@@ -193,13 +239,22 @@ export function ActiveCallStudio({
     return () => window.clearInterval(timer);
   }, [call.connectedAt, call.startedAt]);
 
-  // Initialize WebRTC Peer Manager with server-provided ICE (STUN + TURN) config
+  // Initialize WebRTC Peer Manager with guaranteed live Socket.IO + server ICE (STUN/TURN) config
   useEffect(() => {
     let active = true;
-    const socket = getPulseSocket();
-    if (!socket) return;
 
     async function boot() {
+      let socket = getPulseSocket();
+      if (!socket || !socket.connected) {
+        try {
+          socket = await connectPulseSocket();
+        } catch {
+          if (active) setNotice('Signaling connection unavailable — tap Reconnect to retry.');
+          return;
+        }
+      }
+      if (!active || !socket) return;
+
       let iceServers: IceServerConfigDTO[] = [
         { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
       ];
@@ -261,10 +316,14 @@ export function ActiveCallStudio({
     };
   }, [call.id, currentUser.id]);
 
-  function handleToggleMute() {
+  async function handleToggleMute() {
     const next = !muted;
-    setMuted(next);
-    managerRef.current?.setMuted(next);
+    const actual = await managerRef.current?.setMuted(next);
+    if (typeof actual === 'boolean') {
+      setMuted(actual);
+    } else {
+      setMuted(next);
+    }
   }
 
   async function handleToggleVideo() {
@@ -281,6 +340,11 @@ export function ActiveCallStudio({
     }
   }
 
+  function handleUnlockAudio() {
+    setAudioBlocked(false);
+    setAudioUnlockTick((v) => v + 1);
+  }
+
   async function handleHangup() {
     if (ending) return;
     setEnding(true);
@@ -294,8 +358,11 @@ export function ActiveCallStudio({
     call.participants.filter((p) => p.status === 'joined').length,
   );
   const screenSharePeer = remotePeers.find((p) => p.screenSharing);
-  const hasRemoteVideo = (peer: RemotePeerState) =>
-    Boolean(peer.stream && peer.stream.getVideoTracks().length > 0 && (peer.videoEnabled || peer.screenSharing));
+  const hasRemoteVideo = (peer: RemotePeerState) => {
+    const videoTracks = peer.stream?.getVideoTracks().filter((t) => t.readyState === 'live') ?? [];
+    if (videoTracks.length === 0) return false;
+    return peer.videoEnabled || peer.screenSharing || videoTracks.some((t) => !t.muted);
+  };
 
   const networkLabel =
     networkQuality === 'reconnecting'
@@ -315,7 +382,12 @@ export function ActiveCallStudio({
     return (
       <>
         {remotePeers.map((peer) => (
-          <StreamAudio key={peer.userId} stream={peer.stream} />
+          <StreamAudio
+            key={peer.userId}
+            stream={peer.stream}
+            unlockTick={audioUnlockTick}
+            onAutoplayBlocked={() => setAudioBlocked(true)}
+          />
         ))}
         <div className="fixed bottom-20 lg:bottom-5 right-4 z-50 w-[310px] rounded-2xl bg-[#0F172A] text-white border border-slate-700 shadow-2xl px-4 py-3 flex items-center justify-between gap-3">
           <button
@@ -386,7 +458,12 @@ export function ActiveCallStudio({
     <div className="fixed inset-0 z-50 bg-[#090E1A] text-[#F8FAFC] flex flex-col">
       {/* Remote audio playback elements */}
       {remotePeers.map((peer) => (
-        <StreamAudio key={peer.userId} stream={peer.stream} />
+        <StreamAudio
+          key={peer.userId}
+          stream={peer.stream}
+          unlockTick={audioUnlockTick}
+          onAutoplayBlocked={() => setAudioBlocked(true)}
+        />
       ))}
 
       {/* Top Call Bar */}
@@ -453,12 +530,50 @@ export function ActiveCallStudio({
         </div>
       </header>
 
+      {/* Audio Autoplay Unlock Banner (iOS Safari / strict Chrome) */}
+      {audioBlocked && (
+        <button
+          type="button"
+          onClick={handleUnlockAudio}
+          className="w-full px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+        >
+          <Volume2 className="w-4 h-4" />
+          <span>Browser muted call speaker — tap here to enable call audio</span>
+        </button>
+      )}
+
+      {/* Active Self Screen Share Banner */}
+      {screenSharing && (
+        <div className="px-4 py-2 bg-emerald-500/15 border-b border-emerald-500/30 flex items-center justify-center gap-3 text-xs text-emerald-200">
+          <span>You are sharing your screen</span>
+          <button
+            type="button"
+            onClick={handleToggleScreenShare}
+            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold cursor-pointer"
+          >
+            Stop sharing
+          </button>
+        </div>
+      )}
+
       {/* Notice / Reconnection Banner */}
       {(notice || networkQuality === 'reconnecting') && (
-        <div className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-center text-xs text-amber-200">
-          {networkQuality === 'reconnecting'
-            ? 'Connection interrupted — reconnecting media…'
-            : notice}
+        <div className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-center gap-2 text-center text-xs text-amber-200">
+          <span>
+            {networkQuality === 'reconnecting'
+              ? 'Connection interrupted — reconnecting media…'
+              : notice}
+          </span>
+          {notice && networkQuality !== 'reconnecting' && (
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="p-0.5 rounded hover:bg-amber-500/20 text-amber-200 cursor-pointer"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       )}
 

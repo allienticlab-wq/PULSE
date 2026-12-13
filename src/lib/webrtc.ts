@@ -86,12 +86,15 @@ interface InternalPeerEntry {
   pc: RTCPeerConnection;
   state: RemotePeerState;
   tracks: MediaStreamTrack[];
+  audioSender: RTCRtpSender | null;
+  videoSender: RTCRtpSender | null;
   pendingCandidates: RTCIceCandidateInit[];
   makingOffer: boolean;
   ignoreOffer: boolean;
   iceRestartAttempts: number;
   disconnectGraceTimer: number | null;
   restartTimer: number | null;
+  handshakeTimer: number | null;
   bitrateTier: BitrateTier;
   stableUpSamples: number;
   appliedAudioBitrate: number;
@@ -539,43 +542,99 @@ export class PulseWebRTCManager {
     this.callbacks = opts.callbacks;
   }
 
+  private describeMediaError(err: unknown, context: 'mic' | 'camera' | 'screen'): string {
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      return 'Calls require an HTTPS connection to access microphone, camera, or screen sharing.';
+    }
+    const name = err instanceof DOMException || err instanceof Error ? err.name : '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      if (context === 'screen') {
+        return 'Screen sharing was cancelled or blocked by browser permissions.';
+      }
+      return context === 'camera'
+        ? 'Camera/microphone permission denied — allow access in your browser address bar.'
+        : 'Microphone permission denied — allow access in your browser address bar.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return context === 'camera'
+        ? 'No camera or microphone found on this device.'
+        : 'No microphone found on this device.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return 'Microphone or camera is currently in use by another app or tab.';
+    }
+    if (name === 'NotSupportedError' || name === 'TypeError') {
+      return context === 'screen'
+        ? 'Screen sharing is not supported on this mobile browser or device.'
+        : 'Media capture is not supported in this browser.';
+    }
+    return context === 'screen'
+      ? 'Could not start screen sharing. Check browser permissions and try again.'
+      : 'Could not access microphone/camera — joined in listen-only mode.';
+  }
+
+  private async acquireAudioStream(): Promise<MediaStream> {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: VOICE_AUDIO_CONSTRAINTS });
+    } catch {
+      return await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+  }
+
+  private async acquireCameraStream(): Promise<MediaStream> {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ video: ADAPTIVE_VIDEO_CONSTRAINTS });
+    } catch {
+      return await navigator.mediaDevices.getUserMedia({ video: true });
+    }
+  }
+
   async start(initialVideo: boolean): Promise<{ audioReady: boolean; videoReady: boolean }> {
     let audioReady = false;
     let videoReady = false;
 
     if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: VOICE_AUDIO_CONSTRAINTS,
-          video: initialVideo ? ADAPTIVE_VIDEO_CONSTRAINTS : false,
-        });
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: VOICE_AUDIO_CONSTRAINTS,
+            video: initialVideo ? ADAPTIVE_VIDEO_CONSTRAINTS : false,
+          });
+        } catch (firstErr) {
+          const errName = firstErr instanceof Error ? firstErr.name : '';
+          if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+            throw firstErr;
+          }
+          // Retry with unconstrained defaults for older USB webcams or strict mobile drivers
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: initialVideo,
+          });
+        }
         this.localStream = stream;
         audioReady = stream.getAudioTracks().length > 0;
         videoReady = stream.getVideoTracks().length > 0;
         this.cameraVideoTrack = stream.getVideoTracks()[0] ?? null;
         this.applyTrackContentHints(stream);
-      } catch {
+      } catch (err) {
         // Fallback to audio-only if camera failed
         if (initialVideo) {
           try {
-            const audioOnly = await navigator.mediaDevices.getUserMedia({
-              audio: VOICE_AUDIO_CONSTRAINTS,
-            });
+            const audioOnly = await this.acquireAudioStream();
             this.localStream = audioOnly;
-            audioReady = true;
+            audioReady = audioOnly.getAudioTracks().length > 0;
             this.applyTrackContentHints(audioOnly);
             this.callbacks.onNotice('Camera unavailable — joined with microphone only.');
-          } catch {
-            this.callbacks.onNotice(
-              'Microphone/camera permission unavailable — joined in listen-only mode.',
-            );
+          } catch (audioErr) {
+            this.callbacks.onNotice(this.describeMediaError(audioErr, 'camera'));
           }
         } else {
-          this.callbacks.onNotice('Microphone unavailable — joined in listen-only mode.');
+          this.callbacks.onNotice(this.describeMediaError(err, 'mic'));
         }
       }
     } else {
-      this.callbacks.onNotice('Media devices are unavailable in this browser.');
+      this.callbacks.onNotice(this.describeMediaError(new Error('Unsupported'), 'mic'));
     }
 
     if (this.destroyed) {
@@ -760,6 +819,7 @@ export class PulseWebRTCManager {
         await this.flushPendingCandidates(entry);
 
         if (payload.description.type === 'offer') {
+          await this.bindLocalTracksToTransceivers(entry);
           this.applyCodecPreferences(pc);
           const rawAnswer = await pc.createAnswer();
           const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
@@ -776,11 +836,16 @@ export class PulseWebRTCManager {
           } catch {
             await pc.setLocalDescription(rawAnswer);
           }
-          this.socket.emit('call:signal', {
-            callId: this.callId,
-            targetUserId: payload.fromUserId,
-            description: pc.localDescription,
-          });
+          if (pc.localDescription) {
+            this.socket.emit('call:signal', {
+              callId: this.callId,
+              targetUserId: payload.fromUserId,
+              description: {
+                type: pc.localDescription.type,
+                sdp: pc.localDescription.sdp,
+              },
+            });
+          }
         }
       } else if (payload.candidate) {
         if (pc.remoteDescription && pc.remoteDescription.type) {
@@ -841,6 +906,81 @@ export class PulseWebRTCManager {
     }
   }
 
+  private getActiveAudioTrack(): MediaStreamTrack | null {
+    return this.localStream?.getAudioTracks().find((t) => t.readyState !== 'ended') ?? null;
+  }
+
+  private getActiveVideoTrack(): MediaStreamTrack | null {
+    if (this.screenSharing) {
+      return this.screenStream?.getVideoTracks().find((t) => t.readyState !== 'ended') ?? null;
+    }
+    if (!this.videoEnabled) return null;
+    return this.localStream?.getVideoTracks().find((t) => t.readyState !== 'ended') ?? null;
+  }
+
+  /**
+   * Ensures both audio and video Unified-Plan transceivers are `sendrecv` and bound
+   * to the active local tracks so camera & screen-share toggles never need mid-call renegotiation.
+   */
+  private async bindLocalTracksToTransceivers(entry: InternalPeerEntry) {
+    const pc = entry.pc;
+    const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
+    const audioTrack = this.getActiveAudioTrack();
+    const videoTrack = this.getActiveVideoTrack();
+
+    let audioTransceiver = pc
+      .getTransceivers()
+      .find(
+        (t) =>
+          t.currentDirection !== 'stopped' &&
+          (t.receiver.track?.kind === 'audio' || t.sender.track?.kind === 'audio'),
+      );
+    let videoTransceiver = pc
+      .getTransceivers()
+      .find(
+        (t) =>
+          t.currentDirection !== 'stopped' &&
+          (t.receiver.track?.kind === 'video' || t.sender.track?.kind === 'video'),
+      );
+
+    if (!audioTransceiver) {
+      audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+    } else {
+      try {
+        audioTransceiver.direction = 'sendrecv';
+      } catch {
+        // Ignore if transceiver direction is immutable
+      }
+    }
+
+    if (!videoTransceiver) {
+      videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
+    } else {
+      try {
+        videoTransceiver.direction = 'sendrecv';
+      } catch {
+        // Ignore if transceiver direction is immutable
+      }
+    }
+
+    entry.audioSender = audioTransceiver.sender;
+    entry.videoSender = videoTransceiver.sender;
+
+    if (entry.audioSender.track !== audioTrack) {
+      await entry.audioSender.replaceTrack(audioTrack).catch(() => {});
+    }
+    if (audioTrack) {
+      this.configureSenderParameters(entry.audioSender, 'audio', profile);
+    }
+
+    if (entry.videoSender.track !== videoTrack) {
+      await entry.videoSender.replaceTrack(videoTrack).catch(() => {});
+    }
+    if (videoTrack) {
+      this.configureSenderParameters(entry.videoSender, 'video', profile);
+    }
+  }
+
   private getOrCreatePeer(userId: number, meta: PeerPresencePayload): InternalPeerEntry {
     const existing = this.peers.get(userId);
     if (existing) {
@@ -861,6 +1001,7 @@ export class PulseWebRTCManager {
     });
 
     const initialProfile = ADAPTIVE_PROFILES.hd;
+    const isOfferer = this.currentUserId > userId;
 
     const entry: InternalPeerEntry = {
       pc,
@@ -876,12 +1017,15 @@ export class PulseWebRTCManager {
         reconnecting: false,
       },
       tracks: [],
+      audioSender: null,
+      videoSender: null,
       pendingCandidates: [],
       makingOffer: false,
       ignoreOffer: false,
       iceRestartAttempts: 0,
       disconnectGraceTimer: null,
       restartTimer: null,
+      handshakeTimer: null,
       bitrateTier: initialProfile.tier,
       stableUpSamples: 0,
       appliedAudioBitrate: initialProfile.audioMaxBitrateBps,
@@ -893,15 +1037,34 @@ export class PulseWebRTCManager {
       lastSentHintAt: 0,
     };
 
-    // Attach local audio & video tracks and configure resilient codecs + encodings
-    const activeStream = this.getActiveOutboundStream();
-    if (activeStream) {
-      for (const track of activeStream.getTracks()) {
-        const sender = pc.addTrack(track, activeStream);
-        this.configureSenderParameters(sender, track.kind, initialProfile);
+    // Offerer pre-allocates both audio & video sendrecv transceivers so camera/screen-share
+    // toggles work instantly without mid-call SDP renegotiation. Answerer binds on setRemoteDescription.
+    if (isOfferer) {
+      const outbound = this.getActiveOutboundStream() ?? new MediaStream();
+      const audioTrack = this.getActiveAudioTrack();
+      const videoTrack = this.getActiveVideoTrack();
+
+      const audioTransceiver = pc.addTransceiver('audio', {
+        direction: 'sendrecv',
+        streams: [outbound],
+      });
+      const videoTransceiver = pc.addTransceiver('video', {
+        direction: 'sendrecv',
+        streams: [outbound],
+      });
+      entry.audioSender = audioTransceiver.sender;
+      entry.videoSender = videoTransceiver.sender;
+
+      if (audioTrack) {
+        audioTransceiver.sender.replaceTrack(audioTrack).catch(() => {});
+        this.configureSenderParameters(audioTransceiver.sender, 'audio', initialProfile);
       }
+      if (videoTrack) {
+        videoTransceiver.sender.replaceTrack(videoTrack).catch(() => {});
+        this.configureSenderParameters(videoTransceiver.sender, 'video', initialProfile);
+      }
+      this.applyCodecPreferences(pc);
     }
-    this.applyCodecPreferences(pc);
 
     pc.onicecandidate = (event) => {
       if (event.candidate && !this.destroyed) {
@@ -920,17 +1083,30 @@ export class PulseWebRTCManager {
       );
       entry.tracks.push(incomingTrack);
 
-      incomingTrack.onended = () => {
-        entry.tracks = entry.tracks.filter((t) => t.id !== incomingTrack.id);
-        entry.state.stream = entry.tracks.length > 0 ? new MediaStream(entry.tracks) : null;
+      const refreshRemoteStream = () => {
+        const live = entry.tracks.filter((t) => t.readyState !== 'ended');
+        entry.tracks = live;
+        entry.state.stream = live.length > 0 ? new MediaStream(live) : null;
         this.emitPeers();
       };
 
-      entry.state.stream = new MediaStream(entry.tracks);
-      if (incomingTrack.kind === 'video') {
-        entry.state.videoEnabled = true;
-      }
-      this.emitPeers();
+      incomingTrack.onunmute = () => {
+        if (incomingTrack.kind === 'video') {
+          entry.state.videoEnabled = true;
+        }
+        refreshRemoteStream();
+      };
+
+      incomingTrack.onmute = () => {
+        this.emitPeers();
+      };
+
+      incomingTrack.onended = () => {
+        entry.tracks = entry.tracks.filter((t) => t.id !== incomingTrack.id);
+        refreshRemoteStream();
+      };
+
+      refreshRemoteStream();
     };
 
     pc.oniceconnectionstatechange = () => {
@@ -945,6 +1121,10 @@ export class PulseWebRTCManager {
         if (entry.restartTimer) {
           window.clearTimeout(entry.restartTimer);
           entry.restartTimer = null;
+        }
+        if (entry.handshakeTimer) {
+          window.clearTimeout(entry.handshakeTimer);
+          entry.handshakeTimer = null;
         }
         this.callbacks.onNetworkQualityChanged(
           ADAPTIVE_PROFILES[entry.bitrateTier].quality,
@@ -983,12 +1163,39 @@ export class PulseWebRTCManager {
       entry.state.connectionState = pc.connectionState;
       if (pc.connectionState === 'connected') {
         entry.state.reconnecting = false;
+        if (entry.handshakeTimer) {
+          window.clearTimeout(entry.handshakeTimer);
+          entry.handshakeTimer = null;
+        }
       } else if (pc.connectionState === 'failed') {
         entry.state.reconnecting = true;
         this.scheduleIceRestart(entry);
       }
       this.emitPeers();
     };
+
+    // Handshake watchdog: if ICE hasn't connected after 7s, automatically retry offer/ICE restart
+    entry.handshakeTimer = window.setTimeout(() => {
+      entry.handshakeTimer = null;
+      if (this.destroyed) return;
+      const connected =
+        pc.iceConnectionState === 'connected' ||
+        pc.iceConnectionState === 'completed' ||
+        pc.connectionState === 'connected';
+      if (!connected) {
+        if (isOfferer) {
+          this.createAndSendOffer(entry, true);
+        } else if (pc.remoteDescription === null) {
+          // Ask the offerer to re-announce by re-emitting room presence
+          this.socket.emit('call:join_room', {
+            callId: this.callId,
+            muted: this.muted,
+            videoEnabled: this.videoEnabled,
+            screenSharing: this.screenSharing,
+          });
+        }
+      }
+    }, 7000);
 
     this.peers.set(userId, entry);
     this.emitPeers();
@@ -1104,12 +1311,17 @@ export class PulseWebRTCManager {
         await entry.pc.setLocalDescription(rawOffer);
       }
 
-      this.socket.emit('call:signal', {
-        callId: this.callId,
-        targetUserId: entry.state.userId,
-        description: entry.pc.localDescription,
-        iceRestart,
-      });
+      if (entry.pc.localDescription) {
+        this.socket.emit('call:signal', {
+          callId: this.callId,
+          targetUserId: entry.state.userId,
+          description: {
+            type: entry.pc.localDescription.type,
+            sdp: entry.pc.localDescription.sdp,
+          },
+          iceRestart,
+        });
+      }
     } catch {
       // Offer race handled cleanly via Perfect Negotiation
     } finally {
@@ -1144,7 +1356,38 @@ export class PulseWebRTCManager {
     this.emitPeers();
   }
 
-  setMuted(nextMuted: boolean) {
+  async setMuted(nextMuted: boolean): Promise<boolean> {
+    if (!nextMuted) {
+      let audioTrack = this.getActiveAudioTrack();
+      if (
+        !audioTrack &&
+        typeof navigator !== 'undefined' &&
+        typeof navigator.mediaDevices?.getUserMedia === 'function'
+      ) {
+        try {
+          const micStream = await this.acquireAudioStream();
+          this.applyTrackContentHints(micStream, false);
+          audioTrack = micStream.getAudioTracks()[0] ?? null;
+          if (audioTrack) {
+            if (!this.localStream) {
+              this.localStream = new MediaStream([audioTrack]);
+            } else {
+              this.localStream
+                .getAudioTracks()
+                .forEach((old) => this.localStream?.removeTrack(old));
+              this.localStream.addTrack(audioTrack);
+            }
+            await this.replaceAudioTrackOnAllPeers(audioTrack);
+            this.callbacks.onLocalStreamChanged(this.getActiveOutboundStream());
+          }
+        } catch (err) {
+          this.callbacks.onNotice(this.describeMediaError(err, 'mic'));
+          this.muted = true;
+          return true;
+        }
+      }
+    }
+
     this.muted = nextMuted;
     this.localStream?.getAudioTracks().forEach((track) => {
       track.enabled = !nextMuted;
@@ -1153,6 +1396,22 @@ export class PulseWebRTCManager {
       callId: this.callId,
       muted: this.muted,
     });
+    return this.muted;
+  }
+
+  private async replaceAudioTrackOnAllPeers(track: MediaStreamTrack | null) {
+    for (const entry of this.peers.values()) {
+      const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
+      if (!entry.audioSender) {
+        await this.bindLocalTracksToTransceivers(entry);
+      }
+      if (entry.audioSender) {
+        await entry.audioSender.replaceTrack(track).catch(() => {});
+        if (track) {
+          this.configureSenderParameters(entry.audioSender, 'audio', profile);
+        }
+      }
+    }
   }
 
   async toggleVideo(enable: boolean): Promise<boolean> {
@@ -1164,9 +1423,7 @@ export class PulseWebRTCManager {
       let track = this.cameraVideoTrack;
       if (!track || track.readyState === 'ended') {
         try {
-          const camStream = await navigator.mediaDevices.getUserMedia({
-            video: ADAPTIVE_VIDEO_CONSTRAINTS,
-          });
+          const camStream = await this.acquireCameraStream();
           this.applyTrackContentHints(camStream, false);
           track = camStream.getVideoTracks()[0] ?? null;
           this.cameraVideoTrack = track;
@@ -1180,21 +1437,24 @@ export class PulseWebRTCManager {
               this.localStream.addTrack(track);
             }
           }
-        } catch {
-          this.callbacks.onNotice('Could not access camera.');
+        } catch (err) {
+          this.callbacks.onNotice(this.describeMediaError(err, 'camera'));
           return false;
         }
       }
       if (track) {
         track.enabled = true;
-        await this.replaceOrAddVideoTrack(track);
         this.videoEnabled = true;
+        await this.replaceOrAddVideoTrack(track);
       }
     } else {
       this.localStream?.getVideoTracks().forEach((t) => {
         t.enabled = false;
       });
       this.videoEnabled = false;
+      if (!this.screenSharing) {
+        await this.replaceOrAddVideoTrack(null);
+      }
     }
 
     this.callbacks.onLocalStreamChanged(this.getActiveOutboundStream());
@@ -1206,20 +1466,44 @@ export class PulseWebRTCManager {
   }
 
   async startScreenShare(): Promise<boolean> {
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      this.callbacks.onNotice('Screen sharing is not supported in this browser.');
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getDisplayMedia !== 'function'
+    ) {
+      this.callbacks.onNotice(
+        'Screen sharing requires a desktop browser (Chrome, Edge, Firefox, or Safari). Mobile browsers restrict display capture.',
+      );
       return false;
     }
 
     try {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 20, max: 30 } },
-        audio: false,
-      });
+      let displayStream: MediaStream;
+      try {
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: {
+            width: { ideal: 1920, max: 1920 },
+            height: { ideal: 1080, max: 1080 },
+            frameRate: { ideal: 24, max: 30 },
+          },
+          audio: false,
+        });
+      } catch (firstErr) {
+        const name = firstErr instanceof Error ? firstErr.name : '';
+        if (name === 'NotAllowedError' || name === 'AbortError' || name === 'PermissionDeniedError') {
+          throw firstErr;
+        }
+        displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      }
+
       this.applyTrackContentHints(displayStream, true);
       const screenTrack = displayStream.getVideoTracks()[0];
-      if (!screenTrack) return false;
+      if (!screenTrack) {
+        this.callbacks.onNotice('No screen video track was selected.');
+        return false;
+      }
 
+      this.screenStream?.getTracks().forEach((t) => t.stop());
       this.screenStream = displayStream;
       this.screenSharing = true;
 
@@ -1236,7 +1520,8 @@ export class PulseWebRTCManager {
         videoEnabled: true,
       });
       return true;
-    } catch {
+    } catch (err) {
+      this.callbacks.onNotice(this.describeMediaError(err, 'screen'));
       return false;
     }
   }
@@ -1263,20 +1548,39 @@ export class PulseWebRTCManager {
   }
 
   private async replaceOrAddVideoTrack(track: MediaStreamTrack | null) {
-    const outbound = this.getActiveOutboundStream() ?? new MediaStream();
     for (const entry of this.peers.values()) {
       const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
-      const sender = entry.pc
-        .getSenders()
-        .find((s) => s.track?.kind === 'video' || (!s.track && s.dtmf === null));
-      if (sender && sender.track?.kind === 'video') {
-        await sender.replaceTrack(track);
+      if (!entry.videoSender) {
+        const existingTransceiver = entry.pc
+          .getTransceivers()
+          .find(
+            (t) =>
+              t.currentDirection !== 'stopped' &&
+              (t.receiver.track?.kind === 'video' || t.sender.track?.kind === 'video'),
+          );
+        if (existingTransceiver) {
+          try {
+            existingTransceiver.direction = 'sendrecv';
+          } catch {
+            // Ignore immutable direction
+          }
+          entry.videoSender = existingTransceiver.sender;
+        }
+      }
+
+      if (entry.videoSender) {
+        await entry.videoSender.replaceTrack(track).catch(() => {});
         if (track) {
-          this.configureSenderParameters(sender, 'video', profile);
+          this.configureSenderParameters(entry.videoSender, 'video', profile);
         }
       } else if (track) {
-        const added = entry.pc.addTrack(track, outbound);
-        this.configureSenderParameters(added, 'video', profile);
+        const outbound = this.getActiveOutboundStream() ?? new MediaStream([track]);
+        const added = entry.pc.addTransceiver(track, {
+          direction: 'sendrecv',
+          streams: [outbound],
+        });
+        entry.videoSender = added.sender;
+        this.configureSenderParameters(added.sender, 'video', profile);
         this.applyCodecPreferences(entry.pc);
         await this.createAndSendOffer(entry, false);
       }
@@ -1459,6 +1763,7 @@ export class PulseWebRTCManager {
     if (!entry) return;
     if (entry.disconnectGraceTimer) window.clearTimeout(entry.disconnectGraceTimer);
     if (entry.restartTimer) window.clearTimeout(entry.restartTimer);
+    if (entry.handshakeTimer) window.clearTimeout(entry.handshakeTimer);
     entry.pc.close();
     this.peers.delete(userId);
     this.emitPeers();
@@ -1482,6 +1787,7 @@ export class PulseWebRTCManager {
     for (const entry of this.peers.values()) {
       if (entry.disconnectGraceTimer) window.clearTimeout(entry.disconnectGraceTimer);
       if (entry.restartTimer) window.clearTimeout(entry.restartTimer);
+      if (entry.handshakeTimer) window.clearTimeout(entry.handshakeTimer);
       entry.pc.close();
     }
     this.peers.clear();

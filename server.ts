@@ -511,15 +511,15 @@ function buildIceServersConfig(): IceServerConfigDTO[] {
     return servers;
   }
 
-  // 2. Fallback open-source OpenRelay (metered.ca public coturn) so mobile/CGNAT calls connect out of the box
+  // 2. Fallback open-source OpenRelay (metered.ca public coturn) split by transport for fast ICE gathering
   servers.push(
     {
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-      ],
+      urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443'],
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: ['turn:openrelay.metered.ca:443?transport=tcp'],
       username: 'openrelayproject',
       credential: 'openrelayproject',
     },

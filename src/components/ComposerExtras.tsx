@@ -44,25 +44,33 @@ export function AttachmentMenu({
   ];
 
   return (
-    <div className="absolute bottom-14 left-0 z-30 w-52 py-1.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-xl">
-      {items.map((item) => {
-        const Icon = item.icon;
-        return (
-          <button
-            key={item.label}
-            type="button"
-            onClick={() => {
-              onClose();
-              item.action();
-            }}
-            className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 flex items-center gap-2.5 cursor-pointer"
-          >
-            <Icon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-            <span>{item.label}</span>
-          </button>
-        );
-      })}
-    </div>
+    <>
+      <div
+        className="fixed inset-0 z-20 sm:bg-transparent bg-slate-950/35 animate-pulse-fade"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <div className="fixed inset-x-3 bottom-[calc(4.75rem+var(--safe-bottom))] sm:absolute sm:inset-x-auto sm:bottom-14 sm:left-0 z-30 sm:w-56 py-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-2xl animate-pulse-sheet">
+        <div className="sm:hidden w-9 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-2" />
+        {items.map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.label}
+              type="button"
+              onClick={() => {
+                onClose();
+                item.action();
+              }}
+              className="w-full min-h-[46px] sm:min-h-[40px] px-4 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 active:bg-slate-100 dark:active:bg-slate-800 flex items-center gap-3 sm:gap-2.5 cursor-pointer"
+            >
+              <Icon className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </>
   );
 }
 
@@ -79,43 +87,49 @@ export function StickerGifPicker({
   if (!open) return null;
 
   return (
-    <div className="absolute bottom-14 left-0 sm:left-10 z-30 w-72 sm:w-80 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-xl overflow-hidden">
-      <div className="px-3 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-[#090E1A] flex-1">
+    <>
+      <div
+        className="fixed inset-0 z-20 sm:bg-transparent bg-slate-950/35 animate-pulse-fade"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <div className="fixed inset-x-3 bottom-[calc(4.75rem+var(--safe-bottom))] sm:absolute sm:inset-x-auto sm:bottom-14 sm:left-10 z-30 sm:w-80 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden animate-pulse-sheet">
+        <div className="px-3 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-[#090E1A] flex-1">
+            <button
+              type="button"
+              onClick={() => setTab('stickers')}
+              className={`min-h-[34px] py-1 rounded-md text-xs font-medium cursor-pointer ${
+                tab === 'stickers'
+                  ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-white shadow-xs'
+                  : 'text-slate-500'
+              }`}
+            >
+              Stickers
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('gifs')}
+              className={`min-h-[34px] py-1 rounded-md text-xs font-medium cursor-pointer ${
+                tab === 'gifs'
+                  ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-white shadow-xs'
+                  : 'text-slate-500'
+              }`}
+            >
+              Animated GIFs
+            </button>
+          </div>
           <button
             type="button"
-            onClick={() => setTab('stickers')}
-            className={`py-1 rounded-md text-xs font-medium cursor-pointer ${
-              tab === 'stickers'
-                ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-white'
-                : 'text-slate-500'
-            }`}
+            onClick={onClose}
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+            aria-label="Close sticker picker"
           >
-            Stickers
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('gifs')}
-            className={`py-1 rounded-md text-xs font-medium cursor-pointer ${
-              tab === 'gifs'
-                ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-white'
-                : 'text-slate-500'
-            }`}
-          >
-            Animated GIFs
+            <X className="w-4 h-4" />
           </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-          aria-label="Close sticker picker"
-        >
-          <X className="w-4 h-4" />
-        </button>
-      </div>
 
-      <div className="p-3 grid grid-cols-3 gap-2 max-h-64 overflow-y-auto">
+        <div className="pulse-scroll p-3 grid grid-cols-3 gap-2 max-h-64 overflow-y-auto">
         {tab === 'stickers'
           ? PULSE_STICKERS.map((st) => (
               <button
@@ -150,6 +164,7 @@ export function StickerGifPicker({
             ))}
       </div>
     </div>
+    </>
   );
 }
 
