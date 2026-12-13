@@ -54,10 +54,27 @@ const SMTP_PRESETS: Array<{
   host: string;
   port: number;
   secure: boolean;
+  defaultUser?: string;
 }> = [
-  { id: 'zoho_in', label: 'Zoho India (.in)', host: 'smtp.zoho.in', port: 465, secure: true },
-  { id: 'zoho_com', label: 'Zoho Global (.com)', host: 'smtp.zoho.com', port: 465, secure: true },
-  { id: 'zoho_eu', label: 'Zoho Europe (.eu)', host: 'smtp.zoho.eu', port: 465, secure: true },
+  {
+    id: 'zeptomail_in',
+    label: 'ZeptoMail India',
+    host: 'smtp.zeptomail.in',
+    port: 465,
+    secure: true,
+    defaultUser: 'emailapikey',
+  },
+  {
+    id: 'zeptomail_com',
+    label: 'ZeptoMail Global',
+    host: 'smtp.zeptomail.com',
+    port: 465,
+    secure: true,
+    defaultUser: 'emailapikey',
+  },
+  { id: 'zoho_in', label: 'Zoho Mail (.in)', host: 'smtp.zoho.in', port: 465, secure: true },
+  { id: 'zoho_com', label: 'Zoho Mail (.com)', host: 'smtp.zoho.com', port: 465, secure: true },
+  { id: 'zoho_eu', label: 'Zoho Mail (.eu)', host: 'smtp.zoho.eu', port: 465, secure: true },
   { id: 'custom', label: 'Custom SMTP', host: '', port: 587, secure: false },
 ];
 
@@ -340,6 +357,9 @@ export function AdminDashboard({
     if (preset.host) setSmtpHost(preset.host);
     setSmtpPort(preset.port);
     setSmtpSecure(preset.secure);
+    if (preset.defaultUser && !smtpUser.trim()) {
+      setSmtpUser(preset.defaultUser);
+    }
   }
 
   async function handleSaveSmtp(e: React.FormEvent) {
@@ -357,9 +377,9 @@ export function AdminDashboard({
         smtpFromEmail: smtpFromEmail.trim(),
       };
       if (clearSavedPassword) {
-        payload.clearSmtpPassword = true;
+        payload.smtpPass = '__CLEAR__';
       } else if (smtpPassword.trim()) {
-        payload.smtpPassword = smtpPassword.trim();
+        payload.smtpPass = smtpPassword.trim();
       }
       const res = await authFetch('/api/admin/settings', {
         method: 'PATCH',
@@ -945,7 +965,7 @@ export function AdminDashboard({
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">
                   Quick provider preset
                 </label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {SMTP_PRESETS.map((preset) => (
                     <button
                       key={preset.id}
@@ -973,7 +993,7 @@ export function AdminDashboard({
                     required
                     value={smtpHost}
                     onChange={(e) => setSmtpHost(e.target.value)}
-                    placeholder="smtp.zoho.in"
+                    placeholder="smtp.zeptomail.in"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090E1A] border border-slate-200 dark:border-slate-800 text-sm font-mono focus:outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -999,7 +1019,7 @@ export function AdminDashboard({
                     Use SSL / Implicit TLS
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Enable for port 465 (recommended for Zoho). Turn off for STARTTLS port 587.
+                    Enable for port 465 (SSL). Turn off for port 587 (STARTTLS).
                   </p>
                 </div>
                 <input
@@ -1013,21 +1033,21 @@ export function AdminDashboard({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-                    SMTP Username (Zoho Email)
+                    SMTP Username
                   </label>
                   <input
                     type="text"
                     required
                     value={smtpUser}
                     onChange={(e) => setSmtpUser(e.target.value)}
-                    placeholder="noreply@xperiserv.in"
+                    placeholder="emailapikey or noreply@domain"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090E1A] border border-slate-200 dark:border-slate-800 text-sm font-mono focus:outline-none focus:border-indigo-500"
                   />
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                      Zoho App Password
+                      SMTP Password / Send Mail Token
                     </label>
                     {settings?.smtpPasswordConfigured && (
                       <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
@@ -1046,7 +1066,7 @@ export function AdminDashboard({
                       placeholder={
                         settings?.smtpPasswordConfigured
                           ? 'Leave blank to keep saved password'
-                          : 'Paste 12-char Zoho App Password'
+                          : 'Paste ZeptoMail token or Zoho App Password'
                       }
                       className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090E1A] border border-slate-200 dark:border-slate-800 text-sm font-mono focus:outline-none focus:border-indigo-500"
                     />
@@ -1096,14 +1116,14 @@ export function AdminDashboard({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-                    From Email (must match Zoho account)
+                    From Email (verified sender domain)
                   </label>
                   <input
                     type="email"
                     required
                     value={smtpFromEmail}
                     onChange={(e) => setSmtpFromEmail(e.target.value)}
-                    placeholder="noreply@xperiserv.in"
+                    placeholder="info@mailsystem.xperiserv.in"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090E1A] border border-slate-200 dark:border-slate-800 text-sm font-mono focus:outline-none focus:border-indigo-500"
                   />
                 </div>

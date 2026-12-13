@@ -3,9 +3,10 @@
 # ---- Stage 1: Install & Build Vite Production Bundle ----
 FROM node:22-alpine AS builder
 WORKDIR /app
+ENV NODE_ENV=development
 
-COPY package.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json .npmrc ./
+RUN npm install --include=dev --legacy-peer-deps --no-audit --no-fund
 
 COPY . .
 

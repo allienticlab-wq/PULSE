@@ -7,4 +7,4 @@ if [ "${AUTO_MIGRATE}" = "true" ]; then
 fi
 
 echo "[Pulse] Starting production server on port ${PORT:-3000}..."
-exec npx tsx server.ts
+exec ./node_modules/.bin/tsx server.ts

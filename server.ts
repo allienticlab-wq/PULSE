@@ -354,12 +354,14 @@ const adminSettingsPatchSchema = z.object({
   registrationOpen: z.boolean().optional(),
   maintenanceNotice: z.string().max(280).optional(),
   maxUploadMb: z.number().int().min(1).max(100).optional(),
-  smtpProvider: z.enum(['zoho_in', 'zoho_com', 'zoho_eu', 'custom']).optional(),
+  smtpProvider: z
+    .enum(['zeptomail_in', 'zeptomail_com', 'zoho_in', 'zoho_com', 'zoho_eu', 'custom'])
+    .optional(),
   smtpHost: z.string().trim().max(180).optional(),
   smtpPort: z.number().int().min(1).max(65535).optional(),
   smtpSecure: z.boolean().optional(),
   smtpUser: z.string().trim().max(180).optional(),
-  smtpPass: z.string().max(240).optional(),
+  smtpPass: z.string().max(512).optional(),
   smtpFromName: z.string().trim().max(100).optional(),
   smtpFromEmail: z.string().trim().max(180).optional(),
 });

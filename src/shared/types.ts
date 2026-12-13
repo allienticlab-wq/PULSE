@@ -375,7 +375,13 @@ export interface EncryptedBackupDTO {
 }
 
 // ---- Admin System Management & SMTP DTOs ----
-export type SmtpProviderPreset = 'zoho_in' | 'zoho_com' | 'zoho_eu' | 'custom';
+export type SmtpProviderPreset =
+  | 'zeptomail_in'
+  | 'zeptomail_com'
+  | 'zoho_in'
+  | 'zoho_com'
+  | 'zoho_eu'
+  | 'custom';
 
 export interface SystemSettingsDTO {
   appName: string;
