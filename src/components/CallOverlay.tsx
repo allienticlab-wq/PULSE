@@ -41,9 +41,20 @@ function StreamVideo({
   const ref = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
-    if (ref.current) {
-      ref.current.srcObject = stream;
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    if (stream) {
+      el.play().catch(() => {});
     }
+    const onTrackAdded = () => {
+      el.srcObject = stream;
+      el.play().catch(() => {});
+    };
+    stream?.addEventListener('addtrack', onTrackAdded);
+    return () => {
+      stream?.removeEventListener('addtrack', onTrackAdded);
+    };
   }, [stream]);
 
   return (
@@ -61,9 +72,21 @@ function StreamAudio({ stream }: { stream: MediaStream | null }) {
   const ref = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    if (ref.current) {
-      ref.current.srcObject = stream;
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    if (stream) {
+      el.volume = 1;
+      el.play().catch(() => {});
     }
+    const onTrackAdded = () => {
+      el.srcObject = stream;
+      el.play().catch(() => {});
+    };
+    stream?.addEventListener('addtrack', onTrackAdded);
+    return () => {
+      stream?.removeEventListener('addtrack', onTrackAdded);
+    };
   }, [stream]);
 
   return <audio ref={ref} autoPlay playsInline className="hidden" />;
@@ -154,6 +177,7 @@ export function ActiveCallStudio({
   const [ending, setEnding] = useState(false);
 
   const managerRef = useRef<PulseWebRTCManager | null>(null);
+  const initialVideoRef = useRef(initialVideo);
 
   // Elapsed timer while connected or waiting
   useEffect(() => {
@@ -169,7 +193,7 @@ export function ActiveCallStudio({
     return () => window.clearInterval(timer);
   }, [call.connectedAt, call.startedAt]);
 
-  // Initialize WebRTC Peer Manager with server-provided ICE config
+  // Initialize WebRTC Peer Manager with server-provided ICE (STUN + TURN) config
   useEffect(() => {
     let active = true;
     const socket = getPulseSocket();
@@ -177,7 +201,7 @@ export function ActiveCallStudio({
 
     async function boot() {
       let iceServers: IceServerConfigDTO[] = [
-        { urls: ['stun:stun.l.google.com:19302'] },
+        { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
       ];
       try {
         const res = await authFetch('/api/calls/ice-config');
@@ -221,7 +245,7 @@ export function ActiveCallStudio({
       });
 
       managerRef.current = mgr;
-      const ready = await mgr.start(initialVideo);
+      const ready = await mgr.start(initialVideoRef.current);
       if (active) {
         setMuted(!ready.audioReady);
         setVideoEnabled(ready.videoReady);
@@ -235,7 +259,7 @@ export function ActiveCallStudio({
       managerRef.current?.destroy();
       managerRef.current = null;
     };
-  }, [call.id, currentUser.id, initialVideo]);
+  }, [call.id, currentUser.id]);
 
   function handleToggleMute() {
     const next = !muted;
@@ -429,11 +453,11 @@ export function ActiveCallStudio({
         </div>
       </header>
 
-      {/* Notice / Weak Network Reconnection Banner */}
+      {/* Notice / Reconnection Banner */}
       {(notice || networkQuality === 'reconnecting') && (
         <div className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-center text-xs text-amber-200">
           {networkQuality === 'reconnecting'
-            ? 'Network signal dropped — automatically reconnecting media via ICE restart…'
+            ? 'Connection interrupted — reconnecting media…'
             : notice}
         </div>
       )}

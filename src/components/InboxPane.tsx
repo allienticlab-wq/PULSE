@@ -257,7 +257,9 @@ export function InboxPane({
               (id) => id !== currentUserId,
             );
             const isTyping = typingUsers.length > 0;
-            const draft = (localDrafts[conv.id] ?? conv.draftText ?? '').trim();
+            const draft = !isActive
+              ? (localDrafts[conv.id] ?? conv.draftText ?? '').trim()
+              : '';
             const isOwnLast = conv.lastMessage?.senderId === currentUserId;
             const isGroup = conv.type === 'group';
 

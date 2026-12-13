@@ -177,12 +177,14 @@ export function ChatThread({
   // @mention autocomplete
   const [mentionIndex, setMentionIndex] = useState(0);
 
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const photoVideoInputRef = useRef<HTMLInputElement | null>(null);
   const docInputRef = useRef<HTMLInputElement | null>(null);
   const prevConvIdRef = useRef<number>(conversation.id);
-  const prevCountRef = useRef<number>(messages.length);
+  const prevLastMsgKeyRef = useRef<string | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
 
   const isGroup = conversation.type === 'group';
   const activeWallpaper = resolveThreadWallpaper(
@@ -211,6 +213,15 @@ export function ChatThread({
     };
   }, []);
 
+  // Auto-resize composer textarea cleanly and collapse back to 1 line after sending
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 44), 144);
+    el.style.height = `${nextHeight}px`;
+  }, [draftText, editText, editingMessage, conversation.id]);
+
   // Reset contextual composer states on conversation switch
   useEffect(() => {
     if (prevConvIdRef.current !== conversation.id) {
@@ -224,18 +235,35 @@ export function ChatThread({
       setStickerPickerOpen(false);
       setComposerError(null);
       prevConvIdRef.current = conversation.id;
+      prevLastMsgKeyRef.current = null;
+      isNearBottomRef.current = true;
     }
   }, [conversation.id]);
 
-  // Smooth scroll to bottom on initial thread load or new message arrival
+  // Smart scroll to bottom: instant on thread open, smooth on new message (only if own message or near bottom)
   useEffect(() => {
-    if (messages.length >= prevCountRef.current) {
-      bottomRef.current?.scrollIntoView({
-        behavior: prevCountRef.current === 0 ? 'auto' : 'smooth',
-      });
+    const lastMsg = messages[messages.length - 1];
+    const lastKey = lastMsg ? `${lastMsg.clientMsgId || lastMsg.id}` : null;
+    const prevKey = prevLastMsgKeyRef.current;
+
+    if (lastKey && lastKey !== prevKey) {
+      const isInitialLoad = prevKey === null;
+      const isOwnLatest = lastMsg?.senderId === currentUser.id;
+      if (isInitialLoad || isOwnLatest || isNearBottomRef.current) {
+        bottomRef.current?.scrollIntoView({
+          behavior: isInitialLoad ? 'auto' : 'smooth',
+        });
+      }
+      prevLastMsgKeyRef.current = lastKey;
     }
-    prevCountRef.current = messages.length;
-  }, [messages.length, conversation.id]);
+  }, [messages, conversation.id, currentUser.id]);
+
+  function handleFeedScroll() {
+    const el = feedRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom < 160;
+  }
 
   const pinnedList = conversation.pinnedMessages ?? [];
   const activePinned = pinnedList[activePinIndex % Math.max(pinnedList.length, 1)] ?? null;
@@ -350,7 +378,6 @@ export function ChatThread({
         mentions: extractMentionsFromBody(caption),
       });
       setReplyTarget(null);
-      if (caption) onDraftChange('');
     } catch (err) {
       setComposerError(err instanceof Error ? err.message : 'Upload failed. Please try again.');
     } finally {
@@ -510,6 +537,8 @@ export function ChatThread({
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.nativeEvent.isComposing) return;
+
     if (mentionCandidates.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -837,6 +866,8 @@ export function ChatThread({
 
       {/* Messages Feed */}
       <div
+        ref={feedRef}
+        onScroll={handleFeedScroll}
         className={`flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-2.5 transition-colors duration-200 ${activeWallpaper.className}`}
       >
         {hasMoreHistory && !threadSearchQuery && (

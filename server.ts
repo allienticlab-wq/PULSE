@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -427,16 +428,57 @@ function createApiWriteLimiter(maxRequestsPerMinute = 180) {
 
 function buildIceServersConfig(): IceServerConfigDTO[] {
   const servers: IceServerConfigDTO[] = [
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    {
+      urls: [
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+        'stun:stun2.l.google.com:19302',
+        'stun:stun.cloudflare.com:3478',
+      ],
+    },
   ];
-  const turnUrl = process.env['TURN_URL']?.trim();
-  if (turnUrl) {
-    servers.push({
-      urls: turnUrl,
-      username: process.env['TURN_USERNAME'] || undefined,
-      credential: process.env['TURN_CREDENTIAL'] || undefined,
-    });
+
+  // 1. Self-hosted coturn / custom TURN servers (supports comma-separated UDP/TCP/TLS URLs)
+  const rawTurnUrls = (process.env['TURN_URLS'] || process.env['TURN_URL'] || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+
+  if (rawTurnUrls.length > 0) {
+    const turnSecret = process.env['TURN_SECRET']?.trim();
+    if (turnSecret) {
+      // RFC 5389 / coturn use-auth-secret time-limited HMAC-SHA1 credentials (12h TTL)
+      const expiresAt = Math.floor(Date.now() / 1000) + 12 * 3600;
+      const username = `${expiresAt}:pulse`;
+      const credential = crypto
+        .createHmac('sha1', turnSecret)
+        .update(username)
+        .digest('base64');
+      servers.push({ urls: rawTurnUrls, username, credential });
+    } else {
+      servers.push({
+        urls: rawTurnUrls,
+        username: process.env['TURN_USERNAME'] || undefined,
+        credential: process.env['TURN_CREDENTIAL'] || undefined,
+      });
+    }
+    return servers;
   }
+
+  // 2. Fallback open-source OpenRelay (metered.ca public coturn) so mobile/CGNAT calls connect out of the box
+  servers.push(
+    {
+      urls: [
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+        'turns:openrelay.metered.ca:443?transport=tcp',
+      ],
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+  );
+
   return servers;
 }
 
@@ -2740,20 +2782,70 @@ export function createPulseServer() {
         const { authorized } = await isCallParticipantAuthorized(callId, userId);
         if (!authorized) return;
 
-        await socket.join(`call:${callId}`);
+        const roomName = `call:${callId}`;
+        const mediaState = {
+          callId,
+          muted: Boolean(payload?.muted),
+          videoEnabled: Boolean(payload?.videoEnabled),
+          screenSharing: Boolean(payload?.screenSharing),
+        };
+        socket.data.activeCall = mediaState;
+
+        // Gather existing peers already in this call room before joining
+        const existingSockets = await io.in(roomName).fetchSockets();
+        const existingPeersMap = new Map<
+          number,
+          {
+            userId: number;
+            displayName: string;
+            avatarUrl: string | null;
+            muted: boolean;
+            videoEnabled: boolean;
+            screenSharing: boolean;
+          }
+        >();
+
+        for (const remoteSocket of existingSockets) {
+          const remoteUser = remoteSocket.data.user as
+            | { id: number; displayName?: string; avatarUrl?: string | null }
+            | undefined;
+          if (!remoteUser || remoteUser.id === userId) continue;
+          const remoteState = remoteSocket.data.activeCall as
+            | { muted?: boolean; videoEnabled?: boolean; screenSharing?: boolean }
+            | undefined;
+          existingPeersMap.set(remoteUser.id, {
+            userId: remoteUser.id,
+            displayName: remoteUser.displayName ?? 'Pulse User',
+            avatarUrl: remoteUser.avatarUrl ?? null,
+            muted: Boolean(remoteState?.muted),
+            videoEnabled: Boolean(remoteState?.videoEnabled),
+            screenSharing: Boolean(remoteState?.screenSharing),
+          });
+        }
+
+        await socket.join(roomName);
+
+        // Send existing room roster directly to the joining peer so neither side misses a handshake
+        if (existingPeersMap.size > 0) {
+          socket.emit('call:room_peers', {
+            callId,
+            peers: Array.from(existingPeersMap.values()),
+          });
+        }
+
         const fullUser = socket.data.user as {
           id: number;
           displayName?: string;
           avatarUrl?: string | null;
         };
-        socket.to(`call:${callId}`).emit('call:peer_ready', {
+        socket.to(roomName).emit('call:peer_ready', {
           callId,
           userId,
           displayName: fullUser.displayName ?? 'Pulse User',
           avatarUrl: fullUser.avatarUrl ?? null,
-          muted: Boolean(payload?.muted),
-          videoEnabled: Boolean(payload?.videoEnabled),
-          screenSharing: Boolean(payload?.screenSharing),
+          muted: mediaState.muted,
+          videoEnabled: mediaState.videoEnabled,
+          screenSharing: mediaState.screenSharing,
         });
       },
     );
@@ -2761,6 +2853,9 @@ export function createPulseServer() {
     socket.on('call:leave_room', async (payload: { callId?: number }) => {
       const callId = Number(payload?.callId);
       if (!Number.isInteger(callId) || callId <= 0) return;
+      if (socket.data.activeCall?.callId === callId) {
+        socket.data.activeCall = undefined;
+      }
       await socket.leave(`call:${callId}`);
       socket.to(`call:${callId}`).emit('call:peer_left', { callId, userId });
     });
@@ -2813,6 +2908,18 @@ export function createPulseServer() {
     socket.on('call:media_state', async (payload: unknown) => {
       const parsed = callMediaPatchSchema.safeParse(payload);
       if (!parsed.success) return;
+      if (socket.data.activeCall?.callId === parsed.data.callId) {
+        socket.data.activeCall = {
+          ...socket.data.activeCall,
+          ...(parsed.data.muted !== undefined ? { muted: parsed.data.muted } : {}),
+          ...(parsed.data.videoEnabled !== undefined
+            ? { videoEnabled: parsed.data.videoEnabled }
+            : {}),
+          ...(parsed.data.screenSharing !== undefined
+            ? { screenSharing: parsed.data.screenSharing }
+            : {}),
+        };
+      }
       const ok = await updateCallParticipantMedia(parsed.data.callId, userId, {
         muted: parsed.data.muted,
         videoEnabled: parsed.data.videoEnabled,

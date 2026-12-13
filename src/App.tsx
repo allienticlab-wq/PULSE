@@ -145,6 +145,10 @@ export default function App() {
 
   const typingTimersRef = useRef<Record<string, number>>({});
   const draftSyncTimerRef = useRef<Record<number, number>>({});
+  const draftAbortRef = useRef<Record<number, AbortController>>({});
+  const draftSeqRef = useRef<Record<number, number>>({});
+  const draftTouchedRef = useRef<Set<number>>(new Set());
+  const fetchConvTimerRef = useRef<number | null>(null);
   const selfTypingTimerRef = useRef<number | null>(null);
   const selfTypingActiveRef = useRef<boolean>(false);
 
@@ -170,20 +174,32 @@ export default function App() {
       const data = await res.json();
       const items: ConversationSummaryDTO[] = data.conversations ?? [];
       setConversations(items);
-      // Merge server drafts where no local unsaved override exists
+      // Merge server drafts ONLY on conversations not locally edited/cleared in this session
       setLocalDrafts((prev) => {
+        let changed = false;
         const next = { ...prev };
         for (const c of items) {
-          if (c.draftText && next[c.id] === undefined) {
+          if (c.draftText && next[c.id] === undefined && !draftTouchedRef.current.has(c.id)) {
             next[c.id] = c.draftText;
+            changed = true;
           }
         }
-        return next;
+        return changed ? next : prev;
       });
     } catch {
       // Transient fetch failure handled gracefully
     }
   }, []);
+
+  const scheduleFetchConversations = useCallback(() => {
+    if (fetchConvTimerRef.current !== null) {
+      window.clearTimeout(fetchConvTimerRef.current);
+    }
+    fetchConvTimerRef.current = window.setTimeout(() => {
+      fetchConvTimerRef.current = null;
+      fetchConversations();
+    }, 180);
+  }, [fetchConversations]);
 
   const fetchCommunities = useCallback(async () => {
     try {
@@ -557,7 +573,7 @@ export default function App() {
           ) {
             socket.emit('message:read', { conversationId: incoming.conversationId });
           }
-          fetchConversations();
+          scheduleFetchConversations();
         };
 
         const onMessageUpdated = async (rawUpdated: MessageDTO) => {
@@ -570,7 +586,7 @@ export default function App() {
               [updated.conversationId]: list.map((m) => (m.id === updated.id ? updated : m)),
             };
           });
-          fetchConversations();
+          scheduleFetchConversations();
         };
 
         const onMessageDelivered = (payload: {
@@ -588,7 +604,7 @@ export default function App() {
               ),
             };
           });
-          fetchConversations();
+          scheduleFetchConversations();
         };
 
         const onMessageRead = (payload: { conversationId: number; messageIds: number[] }) => {
@@ -603,7 +619,7 @@ export default function App() {
               ),
             };
           });
-          fetchConversations();
+          scheduleFetchConversations();
         };
 
         const onReactions = (payload: {
@@ -778,7 +794,7 @@ export default function App() {
         socket.on('typing:update', onTypingUpdate);
         socket.on('presence:update', onPresence);
         socket.on('poll:updated', onPollUpdated);
-        socket.on('conversations:refresh', fetchConversations);
+        socket.on('conversations:refresh', scheduleFetchConversations);
         socket.on('call:incoming', onCallIncoming);
         socket.on('call:updated', onCallUpdated);
         socket.on('call:ended', onCallEnded);
@@ -799,6 +815,7 @@ export default function App() {
   }, [
     profile?.onboarded,
     fetchConversations,
+    scheduleFetchConversations,
     fetchCallsData,
     fetchStatusFeed,
     fetchChannels,
@@ -829,19 +846,56 @@ export default function App() {
   }, [activeConvId, profile?.onboarded, fetchMessages, fetchPeerKeyBundle]);
 
   // Handlers
+  function clearDraftImmediately(convId: number) {
+    draftSeqRef.current[convId] = (draftSeqRef.current[convId] ?? 0) + 1;
+    draftTouchedRef.current.add(convId);
+
+    if (draftSyncTimerRef.current[convId]) {
+      window.clearTimeout(draftSyncTimerRef.current[convId]);
+      delete draftSyncTimerRef.current[convId];
+    }
+    if (draftAbortRef.current[convId]) {
+      draftAbortRef.current[convId].abort();
+      delete draftAbortRef.current[convId];
+    }
+
+    setLocalDrafts((prev) => (prev[convId] === '' ? prev : { ...prev, [convId]: '' }));
+    saveLocalDraft(convId, '');
+  }
+
   function handleDraftChange(convId: number, text: string) {
+    const seq = (draftSeqRef.current[convId] ?? 0) + 1;
+    draftSeqRef.current[convId] = seq;
+    draftTouchedRef.current.add(convId);
+
     setLocalDrafts((prev) => ({ ...prev, [convId]: text }));
     saveLocalDraft(convId, text);
 
     if (draftSyncTimerRef.current[convId]) {
       window.clearTimeout(draftSyncTimerRef.current[convId]);
     }
+    if (draftAbortRef.current[convId]) {
+      draftAbortRef.current[convId].abort();
+      delete draftAbortRef.current[convId];
+    }
+
     draftSyncTimerRef.current[convId] = window.setTimeout(() => {
+      delete draftSyncTimerRef.current[convId];
+      if (draftSeqRef.current[convId] !== seq) return;
+      const controller = new AbortController();
+      draftAbortRef.current[convId] = controller;
       authFetch(`/api/conversations/${convId}/member`, {
         method: 'PATCH',
         body: JSON.stringify({ draftText: text }),
-      }).catch(() => {});
-    }, 650);
+        signal: controller.signal,
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (draftAbortRef.current[convId] === controller) {
+            delete draftAbortRef.current[convId];
+          }
+        });
+    }, 750);
   }
 
   function handleTypingActivity() {
@@ -874,15 +928,15 @@ export default function App() {
     const clientMsgId = crypto.randomUUID();
     const nowIso = new Date().toISOString();
 
-    if (payload.type === 'text') {
-      setLocalDrafts((prev) => {
-        const next = { ...prev };
-        delete next[convId];
-        return next;
-      });
-      saveLocalDraft(convId, '');
+    // Immediately clear draft & abort any pending draft sync so sent text NEVER bounces back into the composer
+    if (payload.type === 'text' || payload.body.trim().length > 0) {
+      clearDraftImmediately(convId);
     }
 
+    if (selfTypingTimerRef.current) {
+      window.clearTimeout(selfTypingTimerRef.current);
+      selfTypingTimerRef.current = null;
+    }
     if (selfTypingActiveRef.current) {
       selfTypingActiveRef.current = false;
       getPulseSocket()?.emit('typing:stop', { conversationId: convId });
@@ -969,6 +1023,30 @@ export default function App() {
       [convId]: [...(prev[convId] ?? []), optimistic],
     }));
 
+    // Optimistically update inbox preview & clear server draft preview for instant responsiveness
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === convId
+          ? {
+              ...c,
+              draftText: '',
+              lastMessageAt: nowIso,
+              lastMessage: {
+                id: optimistic.id,
+                senderId: profile.id,
+                senderName: profile.displayName,
+                type: optimistic.type,
+                body: optimistic.body,
+                encrypted: optimistic.encrypted,
+                createdAt: nowIso,
+                status: optimistic.status,
+                deletedForEveryoneAt: null,
+              },
+            }
+          : c,
+      ),
+    );
+
     if (!isOnline || !socket) {
       const nextQueue = enqueueOfflineMessage({
         clientMsgId,
@@ -1016,7 +1094,7 @@ export default function App() {
             }
             return { ...prev, [convId]: [...list, confirmed] };
           });
-          fetchConversations();
+          scheduleFetchConversations();
         } else {
           if (ack?.error && (ack.error.includes('blocked') || ack.error.includes('cannot send'))) {
             setMessagesByConv((prev) => ({
@@ -1405,6 +1483,19 @@ export default function App() {
   }
 
   async function handleSignOut() {
+    for (const timer of Object.values(draftSyncTimerRef.current)) {
+      window.clearTimeout(timer);
+    }
+    draftSyncTimerRef.current = {};
+    for (const ctrl of Object.values(draftAbortRef.current)) {
+      ctrl.abort();
+    }
+    draftAbortRef.current = {};
+    draftTouchedRef.current.clear();
+    if (fetchConvTimerRef.current !== null) {
+      window.clearTimeout(fetchConvTimerRef.current);
+      fetchConvTimerRef.current = null;
+    }
     setIsAppLocked(false);
     disconnectPulseSocket();
     await logOut();
