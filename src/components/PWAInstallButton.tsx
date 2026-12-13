@@ -25,7 +25,16 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   androidMinVersion,
   className = '',
 }) => {
-  const { platform, isAndroid, isIOS, isInstalled, canPromptNative, promptInstall } = usePWAInstall();
+  const {
+    platform,
+    isAndroid,
+    isNativeAndroid,
+    nativeAppVersion,
+    isIOS,
+    isInstalled,
+    canPromptNative,
+    promptInstall,
+  } = usePWAInstall();
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [installing, setInstalling] = useState(false);
 
@@ -86,13 +95,22 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 Web &amp; Android App
               </h3>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                {isInstalled
-                  ? 'Pulse is installed and running in standalone app mode.'
-                  : 'Install Pulse on Android, iOS, or desktop for full-screen messaging and faster reconnects.'}
+                {isNativeAndroid
+                  ? `Running inside the native Pulse Android app${nativeAppVersion ? ` (v${nativeAppVersion})` : ''}.`
+                  : isInstalled
+                    ? 'Pulse is installed and running in standalone app mode.'
+                    : 'Install Pulse on Android, iOS, or desktop for full-screen messaging and faster reconnects.'}
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <span className="rounded-md bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
-                  Platform: {platform === 'android' ? 'Android' : platform === 'ios' ? 'iOS' : 'Desktop Web'}
+                  Platform:{' '}
+                  {isNativeAndroid
+                    ? 'Android Native App'
+                    : platform === 'android'
+                      ? 'Android Web'
+                      : platform === 'ios'
+                        ? 'iOS'
+                        : 'Desktop Web'}
                 </span>
                 {androidMinVersion && (
                   <span className="rounded-md bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
@@ -101,7 +119,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 )}
                 {isInstalled && (
                   <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                    <CheckCircle2 className="h-3 w-3" /> Installed
+                    <CheckCircle2 className="h-3 w-3" /> {isNativeAndroid ? 'Native APK' : 'Installed'}
                   </span>
                 )}
               </div>

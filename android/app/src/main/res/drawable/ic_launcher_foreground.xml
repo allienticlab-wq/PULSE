@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Chat bubble inside adaptive safe zone (central 66dp) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28C39.64,28 28,38.3 28,51C28,56.85 30.48,62.18 34.56,66.22L31.4,77.6C31.14,78.52 32.02,79.34 32.92,79.02L44.62,74.88C47.58,75.6 50.74,76 54,76C68.36,76 80,65.7 80,53C80,40.3 68.36,28 54,28Z" />
+    <!-- Pulse waveform line inside bubble -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37,52L44,52L48.5,41L55,62L60.5,47L64,52L71,52"
+        android:strokeColor="#4F46E5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+</vector>

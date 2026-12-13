@@ -150,6 +150,13 @@ test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth
   assert.equal(typeof publicCfg.appConfig?.maintenanceMode, 'boolean');
   assert.ok(Array.isArray(publicCfg.appConfig?.announcements));
 
+  // Android Digital Asset Links endpoint returns valid JSON array
+  const assetLinksRes = await fetch(`${baseUrl}/.well-known/assetlinks.json`);
+  assert.equal(assetLinksRes.status, 200);
+  assert.ok(assetLinksRes.headers.get('content-type')?.includes('application/json'));
+  const assetLinksJson = await assetLinksRes.json();
+  assert.ok(Array.isArray(assetLinksJson));
+
   // Unknown API route returns clean JSON 404 instead of SPA HTML
   const notFoundRes = await fetch(`${baseUrl}/api/non-existent-route`);
   assert.equal(notFoundRes.status, 404);

@@ -1821,6 +1821,51 @@ export function AdminDashboard({
                           />
                         </label>
                       </div>
+
+                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0B1220] p-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                              Native Android Wrapper Ready (Web → APK / AAB)
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              Package <span className="font-mono text-indigo-600 dark:text-indigo-400">in.xperiserv.pulse</span> · Includes WebRTC camera/mic bridge, native file picker, downloads, and QR deep links.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const url = `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/.well-known/assetlinks.json`;
+                              navigator.clipboard?.writeText(url).then(() => {
+                                onShowToast?.('Copied App Links endpoint URL.');
+                              });
+                            }}
+                            className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            Copy App Links URL
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                          <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
+                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">1. Build APK</span>
+                            <p className="mt-0.5 text-slate-500 dark:text-slate-400">
+                              Run the GitHub Actions APK workflow or open <span className="font-mono">/android</span> in Android Studio.
+                            </p>
+                          </div>
+                          <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
+                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">2. Verify Links</span>
+                            <p className="mt-0.5 text-slate-500 dark:text-slate-400">
+                              Set <span className="font-mono">ANDROID_SHA256_FINGERPRINTS</span> on your server for <span className="font-mono">assetlinks.json</span>.
+                            </p>
+                          </div>
+                          <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
+                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">3. Distribute</span>
+                            <p className="mt-0.5 text-slate-500 dark:text-slate-400">
+                              Paste your APK or Play Store link above to show a one-tap download button to all users.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </form>
 

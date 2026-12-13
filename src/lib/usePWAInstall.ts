@@ -5,9 +5,73 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
+export interface PulseAndroidNativeBridge {
+  getPlatform: () => string;
+  getAppVersion: () => string;
+  getPackageName: () => string;
+  hapticTap: () => void;
+  shareText: (title: string, text: string) => void;
+}
+
+declare global {
+  interface Window {
+    PulseAndroid?: PulseAndroidNativeBridge;
+  }
+}
+
 export type ClientPlatform = 'android' | 'ios' | 'web';
 
+export function isRunningInNativeAndroid(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.PulseAndroid && typeof window.PulseAndroid.getPlatform === 'function') {
+    return true;
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  return /PulseAndroid\//i.test(ua);
+}
+
+export function getNativeAndroidVersion(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (window.PulseAndroid && typeof window.PulseAndroid.getAppVersion === 'function') {
+      return window.PulseAndroid.getAppVersion() || null;
+    }
+  } catch {
+    // Fallback to User-Agent parsing
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const match = ua.match(/PulseAndroid\/([0-9]+(?:\.[0-9]+)*)/i);
+  return match?.[1] ?? null;
+}
+
+export function triggerNativeHaptic(): void {
+  try {
+    if (typeof window !== 'undefined' && window.PulseAndroid?.hapticTap) {
+      window.PulseAndroid.hapticTap();
+    }
+  } catch {
+    // Ignore unsupported environments
+  }
+}
+
+export async function shareViaNativeOrWeb(title: string, text: string): Promise<boolean> {
+  try {
+    if (typeof window !== 'undefined' && window.PulseAndroid?.shareText) {
+      window.PulseAndroid.shareText(title, text);
+      return true;
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      await navigator.share({ title, text });
+      return true;
+    }
+  } catch {
+    // Ignore user cancellation
+  }
+  return false;
+}
+
 export function detectClientPlatform(): ClientPlatform {
+  if (isRunningInNativeAndroid()) return 'android';
   if (typeof navigator === 'undefined') return 'web';
   const ua = navigator.userAgent || '';
   if (/Android/i.test(ua)) return 'android';
@@ -38,11 +102,14 @@ export function useOnlineStatus(): boolean {
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [isNativeAndroid] = useState<boolean>(() => isRunningInNativeAndroid());
+  const [nativeAppVersion] = useState<string | null>(() => getNativeAndroidVersion());
+  const [isInstalled, setIsInstalled] = useState<boolean>(() => isRunningInNativeAndroid());
   const [platform] = useState<ClientPlatform>(() => detectClientPlatform());
 
   useEffect(() => {
     const standalone =
+      isRunningInNativeAndroid() ||
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsInstalled(standalone);
@@ -84,6 +151,8 @@ export function usePWAInstall() {
   return {
     platform,
     isAndroid,
+    isNativeAndroid,
+    nativeAppVersion,
     isIOS,
     isInstalled,
     canPromptNative,

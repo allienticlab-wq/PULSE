@@ -612,6 +612,35 @@ export function createPulseServer() {
     }
   });
 
+  // ---- Android Digital Asset Links (Verified App Links & Trusted Web Activity) ----
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const rawPkg = (process.env['ANDROID_PACKAGE_NAME'] ?? 'in.xperiserv.pulse').trim();
+    const packageName = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(rawPkg)
+      ? rawPkg
+      : 'in.xperiserv.pulse';
+    const fingerprints = (process.env['ANDROID_SHA256_FINGERPRINTS'] ?? '')
+      .split(',')
+      .map((fp) => fp.trim().toUpperCase())
+      .filter((fp) => /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fp));
+
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.json(
+      fingerprints.length > 0
+        ? [
+            {
+              relation: ['delegate_permission/common.handle_all_urls'],
+              target: {
+                namespace: 'android_app',
+                package_name: packageName,
+                sha256_cert_fingerprints: fingerprints,
+              },
+            },
+          ]
+        : [],
+    );
+  });
+
   // ---- Email OTP Authentication & Session Lifecycle (No Google Login) ----
   app.get('/api/auth/public-config', async (_req, res) => {
     try {

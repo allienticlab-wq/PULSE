@@ -7,3 +7,10 @@ coverage/
 .env*
 !.env.example
 .pulse-uploads/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+
