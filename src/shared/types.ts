@@ -14,6 +14,9 @@ export interface UserProfile {
   chatWallpaper?: string;
   role?: 'admin' | 'user';
   isSuspended?: boolean;
+  suspendedReason?: string;
+  warningCount?: number;
+  lastWarningMessage?: string;
   onboarded: boolean;
   online?: boolean;
   twoStepEnabled?: boolean;
@@ -364,6 +367,9 @@ export interface BlockedUserDTO {
 }
 
 export type SafetyReportReason = 'spam' | 'harassment' | 'impersonation' | 'scam' | 'other';
+export type SafetyReportSeverity = 'low' | 'medium' | 'high' | 'critical';
+export type AnnouncementLevel = 'info' | 'warning' | 'critical';
+export type TargetPlatform = 'all' | 'web' | 'android';
 
 export interface EncryptedBackupDTO {
   id: number;
@@ -383,12 +389,50 @@ export type SmtpProviderPreset =
   | 'zoho_eu'
   | 'custom';
 
+export interface SystemAnnouncementDTO {
+  id: number;
+  title: string;
+  body: string;
+  level: AnnouncementLevel;
+  targetPlatform: TargetPlatform;
+  active: boolean;
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface PublicAppConfigDTO {
+  appName: string;
+  appDomain: string;
+  registrationOpen: boolean;
+  maintenanceMode: boolean;
+  maintenanceNotice: string;
+  callsEnabled: boolean;
+  groupsEnabled: boolean;
+  storiesEnabled: boolean;
+  channelsEnabled: boolean;
+  mediaUploadsEnabled: boolean;
+  maxUploadMb: number;
+  androidMinVersion: string;
+  androidDownloadUrl: string;
+  webPushEnabled: boolean;
+  announcements: SystemAnnouncementDTO[];
+}
+
 export interface SystemSettingsDTO {
   appName: string;
   appDomain: string;
   registrationOpen: boolean;
+  maintenanceMode: boolean;
   maintenanceNotice: string;
+  callsEnabled: boolean;
+  groupsEnabled: boolean;
+  storiesEnabled: boolean;
+  channelsEnabled: boolean;
+  mediaUploadsEnabled: boolean;
   maxUploadMb: number;
+  androidMinVersion: string;
+  androidDownloadUrl: string;
+  webPushEnabled: boolean;
   smtpProvider: SmtpProviderPreset;
   smtpHost: string;
   smtpPort: number;
@@ -405,17 +449,22 @@ export interface AdminOverviewStatsDTO {
   totalUsers: number;
   adminCount: number;
   suspendedUsers: number;
+  warnedUsers: number;
   onlineUsers: number;
   totalConversations: number;
   totalGroups: number;
   totalChannels: number;
   totalMessages: number;
+  messagesLast24h: number;
   activeStories: number;
+  activeCalls: number;
   openReports: number;
+  totalReports: number;
   totalMediaFiles: number;
   totalMediaBytes: number;
   activeSessions: number;
   smtpConfigured: boolean;
+  maintenanceMode: boolean;
   uptimeSec: number;
 }
 
@@ -428,6 +477,10 @@ export interface AdminUserRowDTO {
   avatarUrl: string | null;
   role: 'admin' | 'user';
   isSuspended: boolean;
+  suspendedReason: string;
+  warningCount: number;
+  lastWarningMessage: string;
+  reportCount: number;
   onboarded: boolean;
   online: boolean;
   twoStepEnabled: boolean;
@@ -446,12 +499,32 @@ export interface AdminSafetyReportDTO {
   targetName: string;
   targetEmail: string;
   targetSuspended: boolean;
+  targetWarningCount: number;
+  targetReportCount: number;
   conversationId: number | null;
   messageId: number | null;
+  messagePreview: string | null;
+  messageDeleted: boolean;
   reason: SafetyReportReason;
+  severity: SafetyReportSeverity;
   details: string;
   status: 'open' | 'resolved' | 'dismissed';
+  adminNotes: string;
+  resolutionAction: string;
+  resolvedByName: string | null;
+  resolvedAt: string | null;
   createdAt: string;
+}
+
+export interface AdminActiveCallDTO {
+  id: number;
+  conversationId: number;
+  conversationTitle: string;
+  kind: 'voice' | 'video';
+  status: 'ringing' | 'active';
+  initiatorName: string;
+  participantCount: number;
+  startedAt: string;
 }
 
 export interface AdminContentGroupDTO {

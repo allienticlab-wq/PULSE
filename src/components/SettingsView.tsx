@@ -27,6 +27,7 @@ import type {
   EncryptedBackupDTO,
   LinkedDeviceDTO,
   MessageDTO,
+  PublicAppConfigDTO,
   PulseLocale,
   UserProfile,
 } from '../shared/types.ts';
@@ -39,12 +40,14 @@ import { DEFAULT_WALLPAPER_ID, getWallpaperById } from '../lib/wallpapers.ts';
 import { Avatar } from './Avatar.tsx';
 import { PRESET_AVATARS } from './AuthGate.tsx';
 import { WallpaperGallery } from './WallpaperPicker.tsx';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 type SettingsSection = 'profile' | 'appearance' | 'security' | 'devices' | 'privacy' | 'starred';
 
 interface SettingsViewProps {
   user: UserProfile;
   theme: ThemeMode;
+  appConfig?: PublicAppConfigDTO | null;
   localFingerprint?: string;
   conversations?: ConversationSummaryDTO[];
   messagesByConv?: Record<number, MessageDTO[]>;
@@ -60,6 +63,7 @@ interface SettingsViewProps {
 export function SettingsView({
   user,
   theme,
+  appConfig,
   localFingerprint,
   conversations = [],
   messagesByConv = {},
@@ -816,6 +820,13 @@ export function SettingsView({
                   </div>
                 </div>
               )}
+              <div className="pt-6 border-t border-slate-100 dark:border-slate-800">
+                <PWAInstallButton
+                  variant="card"
+                  androidDownloadUrl={appConfig?.androidDownloadUrl}
+                  androidMinVersion={appConfig?.androidMinVersion}
+                />
+              </div>
             </form>
           )}
 

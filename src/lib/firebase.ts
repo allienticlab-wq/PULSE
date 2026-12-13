@@ -1,4 +1,4 @@
-import type { UserProfile } from '../shared/types.ts';
+import type { PublicAppConfigDTO, UserProfile } from '../shared/types.ts';
 
 // In-memory session token (never persisted to localStorage or sessionStorage).
 // Page reloads restore the session via the server-set HttpOnly cookie on /api/auth/session.
@@ -43,6 +43,7 @@ export async function restoreSession(): Promise<{
   user: UserProfile;
   token: string;
   maintenanceNotice?: string;
+  appConfig?: PublicAppConfigDTO;
 } | null> {
   try {
     const res = await fetch('/api/auth/session', {
@@ -64,6 +65,7 @@ export async function restoreSession(): Promise<{
         user: data.user as UserProfile,
         token: data.token as string,
         maintenanceNotice: typeof data.maintenanceNotice === 'string' ? data.maintenanceNotice : '',
+        appConfig: data.appConfig as PublicAppConfigDTO | undefined,
       };
     }
     return null;

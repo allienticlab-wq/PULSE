@@ -3,6 +3,32 @@ import type { Socket } from 'socket.io-client';
 import type { IceServerConfigDTO } from '../shared/types.ts';
 
 export type NetworkQuality = 'good' | 'fair' | 'weak' | 'reconnecting';
+export type BitrateTier = 'hd' | 'balanced' | 'low' | 'ultra-low';
+
+export interface AdaptiveMediaProfile {
+  tier: BitrateTier;
+  quality: Exclude<NetworkQuality, 'reconnecting'>;
+  videoMaxBitrateBps: number;
+  videoMaxFramerate: number;
+  scaleResolutionDownBy: number;
+  degradationPreference: RTCDegradationPreference;
+  audioMaxBitrateBps: number;
+  videoPriority: 'very-low' | 'low' | 'medium' | 'high';
+}
+
+export interface NetworkSampleMetrics {
+  rttMs: number | null;
+  packetLossPct: number | null;
+  jitterMs: number | null;
+  availableOutgoingBitrateBps: number | null;
+}
+
+export interface CodecCapabilityLike {
+  mimeType: string;
+  clockRate?: number;
+  channels?: number;
+  sdpFmtpLine?: string;
+}
 
 export interface RemotePeerState {
   userId: number;
@@ -35,12 +61,25 @@ interface SignalPayload {
   iceRestart?: boolean;
 }
 
+interface NetworkHintPayload {
+  callId: number;
+  fromUserId: number;
+  suggestedTier: BitrateTier;
+}
+
 export interface WebRTCManagerCallbacks {
   onPeersChanged: (peers: RemotePeerState[]) => void;
   onLocalStreamChanged: (stream: MediaStream | null) => void;
   onScreenShareChanged: (sharing: boolean) => void;
   onNetworkQualityChanged: (quality: NetworkQuality, rttMs: number | null) => void;
   onNotice: (message: string) => void;
+}
+
+interface PacketCounterSnapshot {
+  sent: number;
+  lost: number;
+  received: number;
+  inboundLost: number;
 }
 
 interface InternalPeerEntry {
@@ -53,8 +92,61 @@ interface InternalPeerEntry {
   iceRestartAttempts: number;
   disconnectGraceTimer: number | null;
   restartTimer: number | null;
-  currentVideoBitrate: number;
+  bitrateTier: BitrateTier;
+  stableUpSamples: number;
+  appliedAudioBitrate: number;
+  appliedVideoBitrate: number;
+  appliedScaleDown: number;
+  statsSnapshot: PacketCounterSnapshot;
+  remoteHintTier: BitrateTier | null;
+  remoteHintExpiresAt: number;
+  lastSentHintAt: number;
 }
+
+const TIER_ORDER: readonly BitrateTier[] = ['hd', 'balanced', 'low', 'ultra-low'] as const;
+
+export const ADAPTIVE_PROFILES: Record<BitrateTier, AdaptiveMediaProfile> = {
+  hd: {
+    tier: 'hd',
+    quality: 'good',
+    videoMaxBitrateBps: 1_250_000,
+    videoMaxFramerate: 24,
+    scaleResolutionDownBy: 1,
+    degradationPreference: 'balanced',
+    audioMaxBitrateBps: 48_000,
+    videoPriority: 'medium',
+  },
+  balanced: {
+    tier: 'balanced',
+    quality: 'fair',
+    videoMaxBitrateBps: 550_000,
+    videoMaxFramerate: 20,
+    scaleResolutionDownBy: 1.5,
+    degradationPreference: 'maintain-framerate',
+    audioMaxBitrateBps: 32_000,
+    videoPriority: 'medium',
+  },
+  low: {
+    tier: 'low',
+    quality: 'weak',
+    videoMaxBitrateBps: 220_000,
+    videoMaxFramerate: 15,
+    scaleResolutionDownBy: 2,
+    degradationPreference: 'maintain-framerate',
+    audioMaxBitrateBps: 24_000,
+    videoPriority: 'low',
+  },
+  'ultra-low': {
+    tier: 'ultra-low',
+    quality: 'weak',
+    videoMaxBitrateBps: 110_000,
+    videoMaxFramerate: 10,
+    scaleResolutionDownBy: 3,
+    degradationPreference: 'maintain-framerate',
+    audioMaxBitrateBps: 18_000,
+    videoPriority: 'very-low',
+  },
+};
 
 export function formatCallTimer(totalSec: number): string {
   const safe = Math.max(0, Math.floor(totalSec));
@@ -65,6 +157,340 @@ export function formatCallTimer(totalSec: number): string {
     return `${hrs}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   }
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+/**
+ * Ranks RTCRtpCodec capabilities so open-source Opus audio (with RED recovery)
+ * and resilient VP8 / Constrained-Baseline H.264 video (plus RTX/RED/FEC repair)
+ * are always negotiated first.
+ */
+export function prioritizeCodecList<T extends CodecCapabilityLike>(
+  codecs: readonly T[],
+  kind: 'audio' | 'video',
+): T[] {
+  const score = (codec: T): number => {
+    const mime = codec.mimeType.toLowerCase();
+    const fmtp = (codec.sdpFmtpLine ?? '').toLowerCase();
+
+    if (kind === 'audio') {
+      if (mime === 'audio/opus') return 0;
+      if (mime === 'audio/red') return 1;
+      if (mime === 'audio/g722') return 2;
+      if (mime === 'audio/pcmu' || mime === 'audio/pcma') return 3;
+      if (mime === 'audio/cn') return 8;
+      if (mime === 'audio/telephone-event') return 9;
+      return 5;
+    }
+
+    // Video: VP8 first (open-source, ultra-low-latency & packet-loss resilient),
+    // H.264 Constrained Baseline second (broad hardware decode / iOS Safari interop),
+    // keeping RTX/RED/FEC repair streams immediately behind primary codecs.
+    if (mime === 'video/vp8') return 0;
+    if (mime === 'video/h264') {
+      if (fmtp.includes('profile-level-id=42e0') || fmtp.includes('profile-level-id=4200')) {
+        return 1;
+      }
+      return 2;
+    }
+    if (mime === 'video/rtx') return 3;
+    if (mime === 'video/red' || mime === 'video/ulpfec' || mime === 'video/flexfec-03') return 4;
+    if (mime === 'video/vp9') return 5;
+    if (mime === 'video/av1') return 6;
+    return 7;
+  };
+
+  return [...codecs].sort((a, b) => score(a) - score(b));
+}
+
+function mergeFmtpParams(existingParams: string, updates: Record<string, string>): string {
+  const map = new Map<string, string>();
+  const parts = existingParams
+    .split(';')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx > 0) {
+      map.set(part.slice(0, eqIdx).trim(), part.slice(eqIdx + 1).trim());
+    } else {
+      map.set(part, '');
+    }
+  }
+
+  for (const [k, v] of Object.entries(updates)) {
+    map.set(k, v);
+  }
+
+  return Array.from(map.entries())
+    .map(([k, v]) => (v === '' ? k : `${k}=${v}`))
+    .join(';');
+}
+
+function reorderAudioSection(lines: string[], opusMaxBitrateBps: number): string[] {
+  const mLine = lines[0];
+  const mParts = mLine.split(' ');
+  if (mParts.length <= 4) return lines;
+
+  const header = mParts.slice(0, 3);
+  const payloadTypes = mParts.slice(3);
+
+  const codecByPt = new Map<string, string>();
+  for (const line of lines) {
+    const match = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
+    if (match) {
+      codecByPt.set(match[1], match[2].toLowerCase());
+    }
+  }
+
+  const audioRank = (pt: string): number => {
+    const name = codecByPt.get(pt) ?? '';
+    if (name === 'opus') return 0;
+    if (name === 'red') return 1;
+    if (name === 'g722') return 2;
+    if (name === 'pcmu' || name === 'pcma') return 3;
+    if (name === 'cn') return 8;
+    if (name === 'telephone-event') return 9;
+    return 5;
+  };
+
+  const reordered = [...payloadTypes].sort((a, b) => audioRank(a) - audioRank(b));
+  const out = [...lines];
+  out[0] = [...header, ...reordered].join(' ');
+
+  // Apply RFC 7587 Opus resilience flags (in-band FEC, DTX, mono voice, bounded VBR)
+  const opusPts = payloadTypes.filter((pt) => codecByPt.get(pt) === 'opus');
+  const opusTuning: Record<string, string> = {
+    minptime: '10',
+    useinbandfec: '1',
+    usedtx: '1',
+    stereo: '0',
+    'sprop-stereo': '0',
+    cbr: '0',
+    maxaveragebitrate: String(Math.max(16_000, Math.min(64_000, Math.round(opusMaxBitrateBps)))),
+  };
+
+  for (const pt of opusPts) {
+    const fmtpPrefix = `a=fmtp:${pt} `;
+    const fmtpIdx = out.findIndex((l) => l.startsWith(fmtpPrefix));
+    if (fmtpIdx >= 0) {
+      const existing = out[fmtpIdx].slice(fmtpPrefix.length);
+      out[fmtpIdx] = `${fmtpPrefix}${mergeFmtpParams(existing, opusTuning)}`;
+    } else {
+      const rtpmapIdx = out.findIndex((l) => l.startsWith(`a=rtpmap:${pt} `));
+      const newLine = `${fmtpPrefix}${mergeFmtpParams('', opusTuning)}`;
+      if (rtpmapIdx >= 0) {
+        out.splice(rtpmapIdx + 1, 0, newLine);
+      } else {
+        out.push(newLine);
+      }
+    }
+  }
+
+  return out;
+}
+
+function reorderVideoSection(lines: string[]): string[] {
+  const mLine = lines[0];
+  const mParts = mLine.split(' ');
+  if (mParts.length <= 4) return lines;
+
+  const header = mParts.slice(0, 3);
+  const payloadTypes = mParts.slice(3);
+
+  const codecByPt = new Map<string, string>();
+  const fmtpByPt = new Map<string, string>();
+  const rtxByPrimaryPt = new Map<string, string[]>();
+
+  for (const line of lines) {
+    const rtpmap = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)/i);
+    if (rtpmap) {
+      codecByPt.set(rtpmap[1], rtpmap[2].toLowerCase());
+      continue;
+    }
+    const fmtp = line.match(/^a=fmtp:(\d+)\s+(.+)$/i);
+    if (fmtp) {
+      fmtpByPt.set(fmtp[1], fmtp[2].toLowerCase());
+    }
+  }
+
+  const rtxPts = new Set<string>();
+  for (const pt of payloadTypes) {
+    if (codecByPt.get(pt) === 'rtx') {
+      const aptMatch = (fmtpByPt.get(pt) ?? '').match(/(?:^|;|\s)apt=(\d+)/);
+      if (aptMatch) {
+        const primary = aptMatch[1];
+        const list = rtxByPrimaryPt.get(primary) ?? [];
+        list.push(pt);
+        rtxByPrimaryPt.set(primary, list);
+        rtxPts.add(pt);
+      }
+    }
+  }
+
+  const primaryRank = (pt: string): number => {
+    const name = codecByPt.get(pt) ?? '';
+    const fmtp = fmtpByPt.get(pt) ?? '';
+    if (name === 'vp8') return 0;
+    if (name === 'h264') {
+      if (fmtp.includes('profile-level-id=42e0') || fmtp.includes('profile-level-id=4200')) {
+        return 1;
+      }
+      return 2;
+    }
+    if (name === 'red' || name === 'ulpfec' || name === 'flexfec-03') return 3;
+    if (name === 'vp9') return 4;
+    if (name === 'av1') return 5;
+    return 6;
+  };
+
+  const primaries = payloadTypes.filter((pt) => !rtxPts.has(pt));
+  primaries.sort((a, b) => primaryRank(a) - primaryRank(b));
+
+  const reordered: string[] = [];
+  const placed = new Set<string>();
+  for (const pt of primaries) {
+    reordered.push(pt);
+    placed.add(pt);
+    const matchingRtx = rtxByPrimaryPt.get(pt);
+    if (matchingRtx) {
+      for (const rtxPt of matchingRtx) {
+        if (!placed.has(rtxPt)) {
+          reordered.push(rtxPt);
+          placed.add(rtxPt);
+        }
+      }
+    }
+  }
+  // Preserve any unassociated RTX payloads safely at the end
+  for (const pt of payloadTypes) {
+    if (!placed.has(pt)) {
+      reordered.push(pt);
+      placed.add(pt);
+    }
+  }
+
+  const out = [...lines];
+  out[0] = [...header, ...reordered].join(' ');
+  return out;
+}
+
+/**
+ * Enhances an SDP offer/answer so Opus audio (with in-band FEC + DTX) and
+ * VP8 / Constrained-Baseline H.264 video (with paired RTX/FEC repair streams)
+ * are prioritized across all browsers and mobile WebViews.
+ */
+export function enhanceSdpForResilience(
+  sdp: string,
+  options: { opusMaxBitrateBps?: number } = {},
+): string {
+  if (!sdp || !sdp.includes('m=')) return sdp;
+  const opusMaxBitrateBps = options.opusMaxBitrateBps ?? 40_000;
+
+  const hasTrailingNewline = sdp.endsWith('\n');
+  const rawLines = sdp.replace(/\r\n/g, '\n').split('\n');
+  if (hasTrailingNewline && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+
+  const sections: string[][] = [];
+  let current: string[] = [];
+
+  for (const line of rawLines) {
+    if (line.startsWith('m=')) {
+      sections.push(current);
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  sections.push(current);
+
+  const rebuilt = sections.map((sec, idx) => {
+    if (idx === 0 || sec.length === 0) return sec;
+    if (sec[0].startsWith('m=audio ')) {
+      return reorderAudioSection(sec, opusMaxBitrateBps);
+    }
+    if (sec[0].startsWith('m=video ')) {
+      return reorderVideoSection(sec);
+    }
+    return sec;
+  });
+
+  return `${rebuilt.flat().join('\r\n')}${hasTrailingNewline ? '\r\n' : ''}`;
+}
+
+/**
+ * Multi-metric adaptive bitrate controller with instant downgrade on network stress
+ * and hysteresis (2 consecutive clean samples) before stepping quality back up.
+ */
+export function selectAdaptiveMediaProfile(
+  metrics: NetworkSampleMetrics,
+  currentTier: BitrateTier,
+  stableUpSamples: number,
+  ceilingTier: BitrateTier | null = null,
+): { profile: AdaptiveMediaProfile; nextTier: BitrateTier; nextStableUpSamples: number } {
+  let targetRank = 0; // 0 = hd, 1 = balanced, 2 = low, 3 = ultra-low
+
+  if (metrics.rttMs !== null) {
+    if (metrics.rttMs > 480) targetRank = Math.max(targetRank, 3);
+    else if (metrics.rttMs > 280) targetRank = Math.max(targetRank, 2);
+    else if (metrics.rttMs > 150) targetRank = Math.max(targetRank, 1);
+  }
+
+  if (metrics.packetLossPct !== null) {
+    if (metrics.packetLossPct >= 10) targetRank = Math.max(targetRank, 3);
+    else if (metrics.packetLossPct >= 5) targetRank = Math.max(targetRank, 2);
+    else if (metrics.packetLossPct >= 2) targetRank = Math.max(targetRank, 1);
+  }
+
+  if (metrics.jitterMs !== null) {
+    if (metrics.jitterMs > 80) targetRank = Math.max(targetRank, 3);
+    else if (metrics.jitterMs > 45) targetRank = Math.max(targetRank, 2);
+    else if (metrics.jitterMs > 25) targetRank = Math.max(targetRank, 1);
+  }
+
+  if (
+    metrics.availableOutgoingBitrateBps !== null &&
+    metrics.availableOutgoingBitrateBps > 0
+  ) {
+    if (metrics.availableOutgoingBitrateBps < 180_000) targetRank = Math.max(targetRank, 3);
+    else if (metrics.availableOutgoingBitrateBps < 420_000) targetRank = Math.max(targetRank, 2);
+    else if (metrics.availableOutgoingBitrateBps < 900_000) targetRank = Math.max(targetRank, 1);
+  }
+
+  if (ceilingTier) {
+    const ceilingRank = TIER_ORDER.indexOf(ceilingTier);
+    if (ceilingRank >= 0) {
+      targetRank = Math.max(targetRank, ceilingRank);
+    }
+  }
+
+  const currentRank = Math.max(0, TIER_ORDER.indexOf(currentTier));
+  let nextRank = currentRank;
+  let nextStableUpSamples = 0;
+
+  if (targetRank > currentRank) {
+    // Immediate step-down protects Opus voice & prevents frozen video frames
+    nextRank = targetRank;
+    nextStableUpSamples = 0;
+  } else if (targetRank < currentRank) {
+    // Require 2 consecutive healthy intervals before ramping up one tier at a time
+    if (stableUpSamples + 1 >= 2) {
+      nextRank = Math.max(targetRank, currentRank - 1);
+      nextStableUpSamples = 0;
+    } else {
+      nextRank = currentRank;
+      nextStableUpSamples = stableUpSamples + 1;
+    }
+  }
+
+  const nextTier = TIER_ORDER[nextRank];
+  return {
+    profile: ADAPTIVE_PROFILES[nextTier],
+    nextTier,
+    nextStableUpSamples,
+  };
 }
 
 const VOICE_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
@@ -127,6 +553,7 @@ export class PulseWebRTCManager {
         audioReady = stream.getAudioTracks().length > 0;
         videoReady = stream.getVideoTracks().length > 0;
         this.cameraVideoTrack = stream.getVideoTracks()[0] ?? null;
+        this.applyTrackContentHints(stream);
       } catch {
         // Fallback to audio-only if camera failed
         if (initialVideo) {
@@ -136,6 +563,7 @@ export class PulseWebRTCManager {
             });
             this.localStream = audioOnly;
             audioReady = true;
+            this.applyTrackContentHints(audioOnly);
             this.callbacks.onNotice('Camera unavailable — joined with microphone only.');
           } catch {
             this.callbacks.onNotice(
@@ -170,9 +598,25 @@ export class PulseWebRTCManager {
 
     this.statsTimer = window.setInterval(() => {
       this.pollNetworkStatsAndAdapt();
-    }, 3000);
+    }, 2000);
 
     return { audioReady, videoReady };
+  }
+
+  private applyTrackContentHints(stream: MediaStream, isScreen = false) {
+    for (const track of stream.getTracks()) {
+      try {
+        if ('contentHint' in track) {
+          if (track.kind === 'audio') {
+            track.contentHint = 'speech';
+          } else if (track.kind === 'video') {
+            track.contentHint = isScreen ? 'detail' : 'motion';
+          }
+        }
+      } catch {
+        // Ignore unsupported contentHint
+      }
+    }
   }
 
   private bindSocketListeners() {
@@ -181,6 +625,7 @@ export class PulseWebRTCManager {
     this.socket.on('call:peer_left', this.handlePeerLeft);
     this.socket.on('call:signal', this.handleSignal);
     this.socket.on('call:media_state', this.handleRemoteMediaState);
+    this.socket.on('call:network_hint', this.handleRemoteNetworkHint);
     this.socket.on('connect', this.handleSocketReconnected);
   }
 
@@ -190,6 +635,7 @@ export class PulseWebRTCManager {
     this.socket.off('call:peer_left', this.handlePeerLeft);
     this.socket.off('call:signal', this.handleSignal);
     this.socket.off('call:media_state', this.handleRemoteMediaState);
+    this.socket.off('call:network_hint', this.handleRemoteNetworkHint);
     this.socket.off('connect', this.handleSocketReconnected);
   }
 
@@ -201,7 +647,6 @@ export class PulseWebRTCManager {
       videoEnabled: this.videoEnabled,
       screenSharing: this.screenSharing,
     });
-    // Only restart peers whose ICE actually dropped while socket was offline
     for (const entry of this.peers.values()) {
       if (
         entry.pc.iceConnectionState === 'disconnected' ||
@@ -220,7 +665,6 @@ export class PulseWebRTCManager {
     for (const peer of payload.peers) {
       if (peer.userId === this.currentUserId) continue;
       const entry = this.getOrCreatePeer(peer.userId, peer);
-      // Deterministic offerer (higher userId initiates) prevents simultaneous offer glare
       if (this.currentUserId > peer.userId && entry.pc.signalingState === 'stable') {
         await this.createAndSendOffer(entry, false);
       }
@@ -234,7 +678,6 @@ export class PulseWebRTCManager {
 
     const entry = this.getOrCreatePeer(payload.userId, payload);
 
-    // Deterministic offerer (higher userId initiates) avoids dual-offer races
     if (this.currentUserId > payload.userId && entry.pc.signalingState === 'stable') {
       await this.createAndSendOffer(entry, false);
     }
@@ -261,6 +704,24 @@ export class PulseWebRTCManager {
     this.emitPeers();
   };
 
+  private handleRemoteNetworkHint = (payload: NetworkHintPayload) => {
+    if (this.destroyed || payload.callId !== this.callId) return;
+    const entry = this.peers.get(payload.fromUserId);
+    if (!entry) return;
+    if (!TIER_ORDER.includes(payload.suggestedTier)) return;
+
+    entry.remoteHintTier = payload.suggestedTier;
+    entry.remoteHintExpiresAt = Date.now() + 8000;
+
+    const currentIdx = TIER_ORDER.indexOf(entry.bitrateTier);
+    const hintIdx = TIER_ORDER.indexOf(payload.suggestedTier);
+    if (hintIdx > currentIdx) {
+      entry.bitrateTier = payload.suggestedTier;
+      entry.stableUpSamples = 0;
+      this.applyAdaptiveProfileToPeer(entry, ADAPTIVE_PROFILES[payload.suggestedTier]);
+    }
+  };
+
   private handleSignal = async (payload: SignalPayload) => {
     if (
       this.destroyed ||
@@ -285,14 +746,12 @@ export class PulseWebRTCManager {
     try {
       if (payload.description) {
         const readyForOffer =
-          !entry.makingOffer &&
-          (pc.signalingState === 'stable' || entry.ignoreOffer);
+          !entry.makingOffer && (pc.signalingState === 'stable' || entry.ignoreOffer);
         const offerCollision = payload.description.type === 'offer' && !readyForOffer;
 
         entry.ignoreOffer = !polite && offerCollision;
         if (entry.ignoreOffer) return;
 
-        // Polite peer rolls back local offer before accepting incoming remote offer
         if (offerCollision && pc.signalingState !== 'stable') {
           await pc.setLocalDescription({ type: 'rollback' });
         }
@@ -301,8 +760,22 @@ export class PulseWebRTCManager {
         await this.flushPendingCandidates(entry);
 
         if (payload.description.type === 'offer') {
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
+          this.applyCodecPreferences(pc);
+          const rawAnswer = await pc.createAnswer();
+          const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
+          const tunedAnswer: RTCSessionDescriptionInit = {
+            type: rawAnswer.type,
+            sdp: rawAnswer.sdp
+              ? enhanceSdpForResilience(rawAnswer.sdp, {
+                  opusMaxBitrateBps: profile.audioMaxBitrateBps,
+                })
+              : rawAnswer.sdp,
+          };
+          try {
+            await pc.setLocalDescription(tunedAnswer);
+          } catch {
+            await pc.setLocalDescription(rawAnswer);
+          }
           this.socket.emit('call:signal', {
             callId: this.callId,
             targetUserId: payload.fromUserId,
@@ -317,7 +790,6 @@ export class PulseWebRTCManager {
             // Ignore late or duplicate ICE candidate
           }
         } else {
-          // Buffer early trickle-ICE candidates until remote description is applied!
           entry.pendingCandidates.push(payload.candidate);
         }
       }
@@ -336,6 +808,35 @@ export class PulseWebRTCManager {
         await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
       } catch {
         // Ignore invalid/stale buffered candidate
+      }
+    }
+  }
+
+  /**
+   * Configures W3C transceiver codec preferences to prioritize Opus (audio)
+   * and VP8 -> H.264 Constrained Baseline (video) with intact RTX/RED/FEC repair.
+   */
+  private applyCodecPreferences(pc: RTCPeerConnection) {
+    if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') {
+      return;
+    }
+
+    const audioCaps = RTCRtpSender.getCapabilities('audio')?.codecs ?? [];
+    const videoCaps = RTCRtpSender.getCapabilities('video')?.codecs ?? [];
+    const preferredAudio = audioCaps.length > 0 ? prioritizeCodecList(audioCaps, 'audio') : null;
+    const preferredVideo = videoCaps.length > 0 ? prioritizeCodecList(videoCaps, 'video') : null;
+
+    for (const transceiver of pc.getTransceivers()) {
+      if (typeof transceiver.setCodecPreferences !== 'function') continue;
+      const kind = transceiver.sender.track?.kind ?? transceiver.receiver.track?.kind;
+      try {
+        if (kind === 'audio' && preferredAudio) {
+          transceiver.setCodecPreferences(preferredAudio);
+        } else if (kind === 'video' && preferredVideo) {
+          transceiver.setCodecPreferences(preferredVideo);
+        }
+      } catch {
+        // Some browser builds restrict setCodecPreferences on certain transceiver states; SDP fallback handles it
       }
     }
   }
@@ -359,6 +860,8 @@ export class PulseWebRTCManager {
       rtcpMuxPolicy: 'require',
     });
 
+    const initialProfile = ADAPTIVE_PROFILES.hd;
+
     const entry: InternalPeerEntry = {
       pc,
       state: {
@@ -379,17 +882,26 @@ export class PulseWebRTCManager {
       iceRestartAttempts: 0,
       disconnectGraceTimer: null,
       restartTimer: null,
-      currentVideoBitrate: 900_000,
+      bitrateTier: initialProfile.tier,
+      stableUpSamples: 0,
+      appliedAudioBitrate: initialProfile.audioMaxBitrateBps,
+      appliedVideoBitrate: initialProfile.videoMaxBitrateBps,
+      appliedScaleDown: initialProfile.scaleResolutionDownBy,
+      statsSnapshot: { sent: 0, lost: 0, received: 0, inboundLost: 0 },
+      remoteHintTier: null,
+      remoteHintExpiresAt: 0,
+      lastSentHintAt: 0,
     };
 
-    // Attach local audio & video tracks and apply smooth encoding parameters
+    // Attach local audio & video tracks and configure resilient codecs + encodings
     const activeStream = this.getActiveOutboundStream();
     if (activeStream) {
       for (const track of activeStream.getTracks()) {
         const sender = pc.addTrack(track, activeStream);
-        this.configureSenderParameters(sender, track.kind, entry.currentVideoBitrate);
+        this.configureSenderParameters(sender, track.kind, initialProfile);
       }
     }
+    this.applyCodecPreferences(pc);
 
     pc.onicecandidate = (event) => {
       if (event.candidate && !this.destroyed) {
@@ -403,7 +915,6 @@ export class PulseWebRTCManager {
 
     pc.ontrack = (event) => {
       const incomingTrack = event.track;
-      // Replace any previous track of the same kind or ID, then build a fresh MediaStream reference
       entry.tracks = entry.tracks.filter(
         (t) => t.id !== incomingTrack.id && t.readyState !== 'ended',
       );
@@ -415,7 +926,6 @@ export class PulseWebRTCManager {
         this.emitPeers();
       };
 
-      // Fresh MediaStream instance forces React <audio>/<video> srcObject updates reliably
       entry.state.stream = new MediaStream(entry.tracks);
       if (incomingTrack.kind === 'video') {
         entry.state.videoEnabled = true;
@@ -436,7 +946,10 @@ export class PulseWebRTCManager {
           window.clearTimeout(entry.restartTimer);
           entry.restartTimer = null;
         }
-        this.callbacks.onNetworkQualityChanged('good', null);
+        this.callbacks.onNetworkQualityChanged(
+          ADAPTIVE_PROFILES[entry.bitrateTier].quality,
+          null,
+        );
         this.emitPeers();
       } else if (iceState === 'disconnected') {
         // Give transient Wi-Fi/4G micro-drops 2.5s to self-heal before triggering ICE restart
@@ -485,24 +998,71 @@ export class PulseWebRTCManager {
   private async configureSenderParameters(
     sender: RTCRtpSender,
     kind: string,
-    targetVideoBitrate: number,
+    profile: AdaptiveMediaProfile,
   ) {
     try {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
+      const enc = params.encodings[0] as RTCRtpEncodingParameters & {
+        networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+      };
+
       if (kind === 'audio') {
-        params.encodings[0].maxBitrate = 48_000;
+        enc.maxBitrate = profile.audioMaxBitrateBps;
+        enc.priority = 'high';
+        enc.networkPriority = 'high';
       } else if (kind === 'video') {
-        params.encodings[0].maxBitrate = targetVideoBitrate;
-        params.encodings[0].maxFramerate = targetVideoBitrate <= 300_000 ? 15 : 24;
-        params.degradationPreference = 'maintain-framerate';
+        enc.maxBitrate = profile.videoMaxBitrateBps;
+        enc.maxFramerate = this.screenSharing
+          ? Math.min(20, profile.videoMaxFramerate)
+          : profile.videoMaxFramerate;
+        enc.scaleResolutionDownBy = this.screenSharing
+          ? Math.min(1.5, profile.scaleResolutionDownBy)
+          : profile.scaleResolutionDownBy;
+        enc.priority = profile.videoPriority;
+        enc.networkPriority = profile.videoPriority;
+        params.degradationPreference = this.screenSharing
+          ? 'maintain-resolution'
+          : profile.degradationPreference;
       }
       await sender.setParameters(params);
     } catch {
-      // Some mobile browsers restrict certain RTP parameters — safely ignore
+      // Fallback: retry with core maxBitrate only for stricter mobile browser WebRTC stacks
+      try {
+        const minimal = sender.getParameters();
+        if (!minimal.encodings || minimal.encodings.length === 0) {
+          minimal.encodings = [{}];
+        }
+        minimal.encodings[0].maxBitrate =
+          kind === 'audio' ? profile.audioMaxBitrateBps : profile.videoMaxBitrateBps;
+        await sender.setParameters(minimal);
+      } catch {
+        // Safely ignore if sender is closed or unsupported
+      }
     }
+  }
+
+  private applyAdaptiveProfileToPeer(entry: InternalPeerEntry, profile: AdaptiveMediaProfile) {
+    const needsAudioUpdate = entry.appliedAudioBitrate !== profile.audioMaxBitrateBps;
+    const needsVideoUpdate =
+      entry.appliedVideoBitrate !== profile.videoMaxBitrateBps ||
+      entry.appliedScaleDown !== profile.scaleResolutionDownBy;
+
+    if (!needsAudioUpdate && !needsVideoUpdate) return;
+
+    for (const sender of entry.pc.getSenders()) {
+      if (sender.track?.kind === 'audio' && needsAudioUpdate) {
+        this.configureSenderParameters(sender, 'audio', profile);
+      } else if (sender.track?.kind === 'video' && needsVideoUpdate) {
+        this.configureSenderParameters(sender, 'video', profile);
+      }
+    }
+
+    entry.appliedAudioBitrate = profile.audioMaxBitrateBps;
+    entry.appliedVideoBitrate = profile.videoMaxBitrateBps;
+    entry.appliedScaleDown = profile.scaleResolutionDownBy;
   }
 
   private getActiveOutboundStream(): MediaStream | null {
@@ -521,13 +1081,29 @@ export class PulseWebRTCManager {
     if (this.destroyed || entry.makingOffer) return;
     try {
       entry.makingOffer = true;
-      const offer = await entry.pc.createOffer({
+      this.applyCodecPreferences(entry.pc);
+      const rawOffer = await entry.pc.createOffer({
         iceRestart,
         offerToReceiveAudio: true,
         offerToReceiveVideo: true,
       });
       if (this.destroyed) return;
-      await entry.pc.setLocalDescription(offer);
+
+      const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
+      const tunedOffer: RTCSessionDescriptionInit = {
+        type: rawOffer.type,
+        sdp: rawOffer.sdp
+          ? enhanceSdpForResilience(rawOffer.sdp, {
+              opusMaxBitrateBps: profile.audioMaxBitrateBps,
+            })
+          : rawOffer.sdp,
+      };
+      try {
+        await entry.pc.setLocalDescription(tunedOffer);
+      } catch {
+        await entry.pc.setLocalDescription(rawOffer);
+      }
+
       this.socket.emit('call:signal', {
         callId: this.callId,
         targetUserId: entry.state.userId,
@@ -543,7 +1119,6 @@ export class PulseWebRTCManager {
 
   private scheduleIceRestart(entry: InternalPeerEntry) {
     if (this.destroyed || entry.restartTimer || entry.iceRestartAttempts >= 5) return;
-    // Only the deterministic offerer drives automatic ICE restart to prevent collision loops
     const isOfferer = this.currentUserId > entry.state.userId;
     const baseDelay = isOfferer ? 800 : 2800;
     const delayMs = Math.min(8000, baseDelay * 2 ** entry.iceRestartAttempts);
@@ -592,13 +1167,16 @@ export class PulseWebRTCManager {
           const camStream = await navigator.mediaDevices.getUserMedia({
             video: ADAPTIVE_VIDEO_CONSTRAINTS,
           });
+          this.applyTrackContentHints(camStream, false);
           track = camStream.getVideoTracks()[0] ?? null;
           this.cameraVideoTrack = track;
           if (track) {
             if (!this.localStream) {
               this.localStream = new MediaStream([track]);
             } else {
-              this.localStream.getVideoTracks().forEach((old) => this.localStream?.removeTrack(old));
+              this.localStream
+                .getVideoTracks()
+                .forEach((old) => this.localStream?.removeTrack(old));
               this.localStream.addTrack(track);
             }
           }
@@ -638,6 +1216,7 @@ export class PulseWebRTCManager {
         video: { frameRate: { ideal: 20, max: 30 } },
         audio: false,
       });
+      this.applyTrackContentHints(displayStream, true);
       const screenTrack = displayStream.getVideoTracks()[0];
       if (!screenTrack) return false;
 
@@ -686,17 +1265,19 @@ export class PulseWebRTCManager {
   private async replaceOrAddVideoTrack(track: MediaStreamTrack | null) {
     const outbound = this.getActiveOutboundStream() ?? new MediaStream();
     for (const entry of this.peers.values()) {
+      const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
       const sender = entry.pc
         .getSenders()
         .find((s) => s.track?.kind === 'video' || (!s.track && s.dtmf === null));
       if (sender && sender.track?.kind === 'video') {
         await sender.replaceTrack(track);
         if (track) {
-          this.configureSenderParameters(sender, 'video', entry.currentVideoBitrate);
+          this.configureSenderParameters(sender, 'video', profile);
         }
       } else if (track) {
         const added = entry.pc.addTrack(track, outbound);
-        this.configureSenderParameters(added, 'video', entry.currentVideoBitrate);
+        this.configureSenderParameters(added, 'video', profile);
+        this.applyCodecPreferences(entry.pc);
         await this.createAndSendOffer(entry, false);
       }
     }
@@ -706,7 +1287,9 @@ export class PulseWebRTCManager {
     if (this.destroyed || this.peers.size === 0) return;
 
     let worstRttMs: number | null = null;
+    let worstQualityRank = 0; // 0 = good, 1 = fair, 2 = weak
     let anyReconnecting = false;
+    const now = Date.now();
 
     for (const entry of this.peers.values()) {
       if (entry.state.reconnecting) {
@@ -716,34 +1299,145 @@ export class PulseWebRTCManager {
       try {
         const stats = await entry.pc.getStats();
         let peerRttMs: number | null = null;
+        let availableOutBps: number | null = null;
+        let maxJitterMs: number | null = null;
+        let totalPacketsSent = 0;
+        let totalRemoteLost = 0;
+        let totalInboundReceived = 0;
+        let totalInboundLost = 0;
+        let hasRemoteLostReport = false;
+        let hasInboundReport = false;
+
         stats.forEach((report) => {
-          if (
-            report.type === 'candidate-pair' &&
-            report.state === 'succeeded' &&
-            typeof report.currentRoundTripTime === 'number'
-          ) {
-            const ms = Math.round(report.currentRoundTripTime * 1000);
-            if (peerRttMs === null || ms > peerRttMs) {
-              peerRttMs = ms;
+          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            if (typeof report.currentRoundTripTime === 'number') {
+              const ms = Math.round(report.currentRoundTripTime * 1000);
+              if (peerRttMs === null || ms > peerRttMs) {
+                peerRttMs = ms;
+              }
+            }
+            if (
+              typeof report.availableOutgoingBitrate === 'number' &&
+              report.availableOutgoingBitrate > 0
+            ) {
+              if (
+                availableOutBps === null ||
+                report.availableOutgoingBitrate < availableOutBps
+              ) {
+                availableOutBps = report.availableOutgoingBitrate;
+              }
+            }
+          } else if (report.type === 'outbound-rtp') {
+            if (typeof report.packetsSent === 'number') {
+              totalPacketsSent += report.packetsSent;
+            }
+          } else if (report.type === 'remote-inbound-rtp') {
+            hasRemoteLostReport = true;
+            if (typeof report.packetsLost === 'number' && report.packetsLost > 0) {
+              totalRemoteLost += report.packetsLost;
+            }
+            if (typeof report.jitter === 'number') {
+              const jMs = Math.round(report.jitter * 1000);
+              if (maxJitterMs === null || jMs > maxJitterMs) maxJitterMs = jMs;
+            }
+            if (typeof report.roundTripTime === 'number') {
+              const ms = Math.round(report.roundTripTime * 1000);
+              if (peerRttMs === null || ms > peerRttMs) peerRttMs = ms;
+            }
+          } else if (report.type === 'inbound-rtp') {
+            hasInboundReport = true;
+            if (typeof report.packetsReceived === 'number') {
+              totalInboundReceived += report.packetsReceived;
+            }
+            if (typeof report.packetsLost === 'number' && report.packetsLost > 0) {
+              totalInboundLost += report.packetsLost;
+            }
+            if (typeof report.jitter === 'number') {
+              const jMs = Math.round(report.jitter * 1000);
+              if (maxJitterMs === null || jMs > maxJitterMs) maxJitterMs = jMs;
             }
           }
         });
 
-        if (peerRttMs !== null) {
-          if (worstRttMs === null || peerRttMs > worstRttMs) {
-            worstRttMs = peerRttMs;
-          }
-          // Adaptive video bitrate keeps voice smooth and video fluid on weak networks
-          const desiredBitrate =
-            peerRttMs > 380 ? 250_000 : peerRttMs > 180 ? 550_000 : 1_100_000;
-          if (desiredBitrate !== entry.currentVideoBitrate) {
-            entry.currentVideoBitrate = desiredBitrate;
-            const videoSender = entry.pc.getSenders().find((s) => s.track?.kind === 'video');
-            if (videoSender) {
-              this.configureSenderParameters(videoSender, 'video', desiredBitrate);
-            }
+        // Compute interval packet-loss percentages from cumulative RTP counters
+        let outboundLossPct: number | null = null;
+        if (hasRemoteLostReport && totalPacketsSent > entry.statsSnapshot.sent) {
+          const deltaSent = totalPacketsSent - entry.statsSnapshot.sent;
+          const deltaLost = Math.max(0, totalRemoteLost - entry.statsSnapshot.lost);
+          const denom = deltaSent + deltaLost;
+          if (denom >= 10) {
+            outboundLossPct = (deltaLost / denom) * 100;
           }
         }
+
+        let inboundLossPct: number | null = null;
+        if (hasInboundReport && totalInboundReceived > entry.statsSnapshot.received) {
+          const deltaRecv = totalInboundReceived - entry.statsSnapshot.received;
+          const deltaInLost = Math.max(0, totalInboundLost - entry.statsSnapshot.inboundLost);
+          const denom = deltaRecv + deltaInLost;
+          if (denom >= 10) {
+            inboundLossPct = (deltaInLost / denom) * 100;
+          }
+        }
+
+        entry.statsSnapshot = {
+          sent: totalPacketsSent,
+          lost: totalRemoteLost,
+          received: totalInboundReceived,
+          inboundLost: totalInboundLost,
+        };
+
+        // Receiver-driven congestion hint: notify remote sender if our downlink is dropping packets
+        if (
+          inboundLossPct !== null &&
+          inboundLossPct >= 6 &&
+          now - entry.lastSentHintAt >= 4000
+        ) {
+          entry.lastSentHintAt = now;
+          this.socket.emit('call:network_hint', {
+            callId: this.callId,
+            targetUserId: entry.state.userId,
+            suggestedTier: inboundLossPct >= 12 ? 'ultra-low' : 'low',
+          });
+        }
+
+        const worstLossPct =
+          outboundLossPct !== null && inboundLossPct !== null
+            ? Math.max(outboundLossPct, inboundLossPct)
+            : (outboundLossPct ?? inboundLossPct);
+
+        const activeCeiling =
+          entry.remoteHintTier && now < entry.remoteHintExpiresAt ? entry.remoteHintTier : null;
+        if (entry.remoteHintTier && now >= entry.remoteHintExpiresAt) {
+          entry.remoteHintTier = null;
+        }
+
+        const decision = selectAdaptiveMediaProfile(
+          {
+            rttMs: peerRttMs,
+            packetLossPct: worstLossPct,
+            jitterMs: maxJitterMs,
+            availableOutgoingBitrateBps: availableOutBps,
+          },
+          entry.bitrateTier,
+          entry.stableUpSamples,
+          activeCeiling,
+        );
+
+        entry.bitrateTier = decision.nextTier;
+        entry.stableUpSamples = decision.nextStableUpSamples;
+        this.applyAdaptiveProfileToPeer(entry, decision.profile);
+
+        if (peerRttMs !== null && (worstRttMs === null || peerRttMs > worstRttMs)) {
+          worstRttMs = peerRttMs;
+        }
+        const qRank =
+          decision.profile.quality === 'weak'
+            ? 2
+            : decision.profile.quality === 'fair'
+              ? 1
+              : 0;
+        if (qRank > worstQualityRank) worstQualityRank = qRank;
       } catch {
         // Ignore transient stats error
       }
@@ -751,11 +1445,9 @@ export class PulseWebRTCManager {
 
     if (anyReconnecting) {
       this.callbacks.onNetworkQualityChanged('reconnecting', worstRttMs);
-    } else if (worstRttMs === null) {
-      this.callbacks.onNetworkQualityChanged('good', null);
-    } else if (worstRttMs > 380) {
+    } else if (worstQualityRank >= 2) {
       this.callbacks.onNetworkQualityChanged('weak', worstRttMs);
-    } else if (worstRttMs > 180) {
+    } else if (worstQualityRank === 1) {
       this.callbacks.onNetworkQualityChanged('fair', worstRttMs);
     } else {
       this.callbacks.onNetworkQualityChanged('good', worstRttMs);

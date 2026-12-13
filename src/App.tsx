@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CircleDashed,
+  Megaphone,
   MessageSquare,
   Moon,
   Phone,
   Settings,
   Shield,
   Sun,
+  X,
 } from 'lucide-react';
 import { authFetch, logOut, restoreSession } from './lib/firebase.ts';
 import { connectPulseSocket, disconnectPulseSocket, getPulseSocket } from './lib/socket.ts';
@@ -28,6 +30,7 @@ import {
   type LocalIdentityKeyPair,
 } from './lib/e2ee.ts';
 import type {
+  AdminSafetyReportDTO,
   CallKind,
   CallSessionDTO,
   ChannelSummaryDTO,
@@ -36,6 +39,7 @@ import type {
   DeviceKeyBundleDTO,
   MessageDTO,
   PollDTO,
+  PublicAppConfigDTO,
   StatusAuthorGroupDTO,
   StatusStoryDTO,
   UserProfile,
@@ -63,6 +67,8 @@ import {
 } from './components/SecurityOverlays.tsx';
 import { WallpaperPickerModal } from './components/WallpaperPicker.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { detectClientPlatform } from './lib/usePWAInstall.ts';
 import { DEFAULT_WALLPAPER_ID, getWallpaperById } from './lib/wallpapers.ts';
 
 type NavTab = 'chats' | 'status' | 'calls' | 'settings' | 'admin';
@@ -121,7 +127,24 @@ export default function App() {
   const [peerKeyBundles, setPeerKeyBundles] = useState<Record<number, DeviceKeyBundleDTO[]>>({});
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
-  const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [reportTarget, setReportTarget] = useState<{
+    targetUserId: number | null;
+    conversationId: number;
+    contactName: string;
+    messageId?: number | null;
+    messagePreview?: string | null;
+  } | null>(null);
+
+  // Admin real-time platform governance, announcements & warnings state
+  const [appConfig, setAppConfig] = useState<PublicAppConfigDTO | null>(null);
+  const [openReportsCount, setOpenReportsCount] = useState(0);
+  const [liveReportsVersion, setLiveReportsVersion] = useState(0);
+  const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState<number[]>([]);
+  const [activeAdminWarning, setActiveAdminWarning] = useState<{
+    message: string;
+    warningCount: number;
+  } | null>(null);
+  const clientPlatform = useRef(detectClientPlatform()).current;
 
   const activeConvIdRef = useRef<number | null>(null);
   activeConvIdRef.current = activeConvId;
@@ -375,10 +398,13 @@ export default function App() {
   }, []);
 
   const loadSignedInWorkspace = useCallback(
-    async (user: UserProfile, notice?: string) => {
+    async (user: UserProfile, notice?: string, initialConfig?: PublicAppConfigDTO) => {
       setSyncError(null);
       setProfile(user);
-      if (typeof notice === 'string') {
+      if (initialConfig) {
+        setAppConfig(initialConfig);
+        setMaintenanceNotice(initialConfig.maintenanceNotice || '');
+      } else if (typeof notice === 'string') {
         setMaintenanceNotice(notice);
       }
       if (user.appLockEnabled && user.twoStepEnabled) {
@@ -386,12 +412,38 @@ export default function App() {
       }
       setLoadingConversations(true);
       try {
-        await Promise.all([
+        const tasks: Array<Promise<unknown>> = [
           fetchConversations(),
           fetchCommunities(),
           fetchCallsData(true),
           fetchUpdatesData(true),
-        ]);
+        ];
+        if (!initialConfig) {
+          tasks.push(
+            fetch('/api/auth/public-config')
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data) => {
+                if (data?.appConfig) {
+                  setAppConfig(data.appConfig);
+                  setMaintenanceNotice(data.appConfig.maintenanceNotice || '');
+                }
+              })
+              .catch(() => {}),
+          );
+        }
+        if (user.role === 'admin') {
+          tasks.push(
+            authFetch('/api/admin/overview')
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data) => {
+                if (typeof data?.stats?.openReports === 'number') {
+                  setOpenReportsCount(data.stats.openReports);
+                }
+              })
+              .catch(() => {}),
+          );
+        }
+        await Promise.all(tasks);
       } catch {
         setSyncError('Connection issue while loading your workspace.');
       } finally {
@@ -413,7 +465,7 @@ export default function App() {
           return;
         }
         setAuthReady(true);
-        await loadSignedInWorkspace(session.user, session.maintenanceNotice);
+        await loadSignedInWorkspace(session.user, session.maintenanceNotice, session.appConfig);
       })
       .catch(() => {
         if (active) setAuthReady(true);
@@ -783,10 +835,72 @@ export default function App() {
           }
         };
 
+        const onSystemConfigUpdated = (cfg: PublicAppConfigDTO) => {
+          if (!cfg) return;
+          setAppConfig(cfg);
+          setMaintenanceNotice(cfg.maintenanceNotice || '');
+        };
+
+        const onAdminReportNew = (report: AdminSafetyReportDTO) => {
+          setOpenReportsCount((c) => c + 1);
+          setLiveReportsVersion((v) => v + 1);
+          showToast(
+            `New safety report #${report.id} (${report.reason}) against ${report.targetName}.`,
+          );
+        };
+
+        const onAdminReportsRefresh = () => {
+          setLiveReportsVersion((v) => v + 1);
+          if (profileRef.current?.role === 'admin') {
+            authFetch('/api/admin/overview')
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data) => {
+                if (typeof data?.stats?.openReports === 'number') {
+                  setOpenReportsCount(data.stats.openReports);
+                }
+              })
+              .catch(() => {});
+          }
+        };
+
+        const onAdminWarning = (payload: { message?: string; warningCount?: number }) => {
+          if (payload?.message) {
+            setActiveAdminWarning({
+              message: payload.message,
+              warningCount: payload.warningCount ?? 1,
+            });
+          }
+        };
+
+        const onMessageDeletedByAdmin = (payload: {
+          conversationId?: number;
+          messageId?: number;
+          deletedForEveryoneAt?: string;
+        }) => {
+          if (!payload?.conversationId || !payload?.messageId) return;
+          setMessagesByConv((prev) => {
+            const list = prev[payload.conversationId!];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [payload.conversationId!]: list.map((m) =>
+                m.id === payload.messageId
+                  ? {
+                      ...m,
+                      body: '',
+                      deletedForEveryoneAt: payload.deletedForEveryoneAt ?? new Date().toISOString(),
+                    }
+                  : m,
+              ),
+            };
+          });
+        };
+
         socket.on('connect', onConnect);
         socket.on('disconnect', onDisconnect);
         socket.on('message:new', onMessageNew);
         socket.on('message:updated', onMessageUpdated);
+        socket.on('message:deleted', onMessageDeletedByAdmin);
         socket.on('message:delivered', onMessageDelivered);
         socket.on('message:read', onMessageRead);
         socket.on('message:reactions', onReactions);
@@ -802,6 +916,10 @@ export default function App() {
         socket.on('status:viewed', fetchStatusFeed);
         socket.on('channels:refresh', fetchChannels);
         socket.on('keys:updated', onKeysUpdated);
+        socket.on('system:config_updated', onSystemConfigUpdated);
+        socket.on('admin:report_new', onAdminReportNew);
+        socket.on('admin:reports_refresh', onAdminReportsRefresh);
+        socket.on('admin:warning', onAdminWarning);
 
         if (socket.connected) onConnect();
       })
@@ -1615,7 +1733,7 @@ export default function App() {
                 { id: 'calls', label: t(profile.locale, 'nav.calls'), icon: Phone, badge: activeCalls.length },
                 { id: 'settings', label: t(profile.locale, 'nav.settings'), icon: Settings, badge: 0 },
                 ...(profile.role === 'admin'
-                  ? [{ id: 'admin' as const, label: 'Admin', icon: Shield, badge: 0 }]
+                  ? [{ id: 'admin' as const, label: 'Admin', icon: Shield, badge: openReportsCount }]
                   : []),
               ] as const
             ).map((item) => {
@@ -1636,7 +1754,11 @@ export default function App() {
                 >
                   <Icon className="w-5 h-5" />
                   {item.badge > 0 && (
-                    <span className="absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white text-[10px] font-mono tabular-nums flex items-center justify-center">
+                    <span
+                      className={`absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full text-white text-[10px] font-mono tabular-nums flex items-center justify-center ${
+                        item.id === 'admin' ? 'bg-rose-600' : 'bg-indigo-600'
+                      }`}
+                    >
                       {item.badge > 9 ? '9+' : item.badge}
                     </span>
                   )}
@@ -1675,6 +1797,50 @@ export default function App() {
             <span className="truncate">{maintenanceNotice}</span>
           </div>
         )}
+        {/* Targeted Web / Android System Broadcast Announcements */}
+        {(appConfig?.announcements ?? [])
+          .filter(
+            (a) =>
+              a.active &&
+              !dismissedAnnouncementIds.includes(a.id) &&
+              (a.targetPlatform === 'all' ||
+                (a.targetPlatform === 'android' && clientPlatform === 'android') ||
+                (a.targetPlatform === 'web' && clientPlatform !== 'android')),
+          )
+          .slice(0, 2)
+          .map((ann) => (
+            <div
+              key={ann.id}
+              className={`shrink-0 border-b px-4 py-2 text-xs flex items-center justify-between gap-3 ${
+                ann.level === 'critical'
+                  ? 'bg-rose-600 text-white border-rose-700'
+                  : ann.level === 'warning'
+                    ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-amber-200 border-amber-200 dark:border-amber-500/30'
+                    : 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-900 dark:text-indigo-200 border-indigo-200 dark:border-indigo-500/30'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Megaphone className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-semibold shrink-0">{ann.title}:</span>
+                <span className="truncate">{ann.body}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <PWAInstallButton
+                  variant="compact"
+                  androidDownloadUrl={appConfig?.androidDownloadUrl}
+                  androidMinVersion={appConfig?.androidMinVersion}
+                />
+                <button
+                  type="button"
+                  onClick={() => setDismissedAnnouncementIds((prev) => [...prev, ann.id])}
+                  aria-label="Dismiss announcement"
+                  className="p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
         <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden">
         {syncError && (
           <div className="fixed top-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs shadow-lg">
@@ -1715,6 +1881,8 @@ export default function App() {
                   setJoinInviteOpen(true);
                 }}
                 onTogglePinConversation={handleTogglePinConversation}
+                androidDownloadUrl={appConfig?.androidDownloadUrl}
+                androidMinVersion={appConfig?.androidMinVersion}
               />
             </div>
 
@@ -1770,6 +1938,15 @@ export default function App() {
                     onOpenSafetyNumber={() => setSafetyModalOpen(true)}
                     onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
                     onUnblockContact={(uid) => handleToggleBlockUser(uid, true)}
+                    onReportMessage={(msg) =>
+                      setReportTarget({
+                        targetUserId: msg.senderId,
+                        conversationId: activeConversation.id,
+                        contactName: msg.senderName || activeConversation.title,
+                        messageId: msg.id > 0 ? msg.id : null,
+                        messagePreview: (msg.body || `[${msg.type}]`).slice(0, 220),
+                      })
+                    }
                   />
 
                   {infoDrawerOpen && (
@@ -1801,7 +1978,15 @@ export default function App() {
                         onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
                         onChangeDisappearingTtl={handleChangeDisappearingTtl}
                         onToggleBlockUser={handleToggleBlockUser}
-                        onOpenReportModal={() => setReportModalOpen(true)}
+                        onOpenReportModal={() =>
+                          setReportTarget({
+                            targetUserId: activeConversation.otherUser?.id ?? null,
+                            conversationId: activeConversation.id,
+                            contactName: activeConversation.title,
+                            messageId: null,
+                            messagePreview: null,
+                          })
+                        }
                       />
                     </div>
                   )}
@@ -1875,6 +2060,7 @@ export default function App() {
           <SettingsView
             user={profile}
             theme={theme}
+            appConfig={appConfig}
             localFingerprint={localKeyPair?.fingerprint}
             conversations={conversations}
             messagesByConv={messagesByConv}
@@ -1893,7 +2079,10 @@ export default function App() {
         {activeTab === 'admin' && profile.role === 'admin' && (
           <AdminDashboard
             currentUser={profile}
+            liveReportsVersion={liveReportsVersion}
+            onOpenReportsCountChange={setOpenReportsCount}
             onMaintenanceNoticeChanged={setMaintenanceNotice}
+            onAppConfigChanged={setAppConfig}
             onShowToast={showToast}
           />
         )}
@@ -1915,7 +2104,7 @@ export default function App() {
               { id: 'calls', label: t(profile.locale, 'nav.calls'), icon: Phone, badge: activeCalls.length },
               { id: 'settings', label: t(profile.locale, 'nav.settings'), icon: Settings, badge: 0 },
               ...(profile.role === 'admin'
-                ? [{ id: 'admin' as const, label: 'Admin', icon: Shield, badge: 0 }]
+                ? [{ id: 'admin' as const, label: 'Admin', icon: Shield, badge: openReportsCount }]
                 : []),
             ] as const
           ).map((tab) => {
@@ -1935,7 +2124,11 @@ export default function App() {
                 <div className="relative">
                   <Icon className="w-5 h-5" />
                   {tab.badge > 0 && (
-                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white text-[10px] font-mono tabular-nums flex items-center justify-center">
+                    <span
+                      className={`absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-white text-[10px] font-mono tabular-nums flex items-center justify-center ${
+                        tab.id === 'admin' ? 'bg-rose-600' : 'bg-indigo-600'
+                      }`}
+                    >
                       {tab.badge > 9 ? '9+' : tab.badge}
                     </span>
                   )}
@@ -2026,33 +2219,90 @@ export default function App() {
 
       {/* Phase 4 Security & Privacy Overlays */}
       {activeConversation && activeConversation.type === 'dm' && (
-        <>
-          <SafetyNumberModal
-            open={safetyModalOpen}
-            contactName={activeConversation.title}
-            myPublicJwk={localKeyPair?.publicJwk ?? null}
-            peerPublicJwk={activePeerPublicJwk}
-            myFingerprint={localKeyPair?.fingerprint ?? ''}
-            peerFingerprint={activePeerBundle?.fingerprint ?? null}
-            theme={theme}
-            onClose={() => setSafetyModalOpen(false)}
-          />
-          <ReportContactModal
-            open={reportModalOpen}
-            targetUserId={activeConversation.otherUser?.id ?? null}
-            conversationId={activeConversation.id}
-            contactName={activeConversation.title}
-            onClose={() => setReportModalOpen(false)}
-            onReported={(blocked) => {
-              fetchConversations();
-              showToast(
-                blocked
-                  ? 'Report submitted and contact blocked.'
-                  : 'Report submitted confidentially.',
-              );
-            }}
-          />
-        </>
+        <SafetyNumberModal
+          open={safetyModalOpen}
+          contactName={activeConversation.title}
+          myPublicJwk={localKeyPair?.publicJwk ?? null}
+          peerPublicJwk={activePeerPublicJwk}
+          myFingerprint={localKeyPair?.fingerprint ?? ''}
+          peerFingerprint={activePeerBundle?.fingerprint ?? null}
+          theme={theme}
+          onClose={() => setSafetyModalOpen(false)}
+        />
+      )}
+
+      {reportTarget && (
+        <ReportContactModal
+          open={true}
+          targetUserId={reportTarget.targetUserId}
+          conversationId={reportTarget.conversationId}
+          contactName={reportTarget.contactName}
+          messageId={reportTarget.messageId ?? null}
+          messagePreview={reportTarget.messagePreview ?? null}
+          onClose={() => setReportTarget(null)}
+          onReported={(blocked) => {
+            fetchConversations();
+            showToast(
+              blocked
+                ? 'Report sent to Admin and contact blocked.'
+                : 'Report delivered directly to the Admin safety queue.',
+            );
+          }}
+        />
+      )}
+
+      {/* Official Admin Warning Notice Modal */}
+      {activeAdminWarning && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#111827] border border-amber-300 dark:border-amber-500/40 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-2.5 text-amber-600 dark:text-amber-400">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="font-display font-bold text-base text-[#0F172A] dark:text-white">
+                Official Safety Warning (#{activeAdminWarning.warningCount})
+              </h3>
+            </div>
+            <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+              {activeAdminWarning.message}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Please follow Pulse community safety guidelines. Repeated violations may lead to account suspension.
+            </p>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setActiveAdminWarning(null)}
+                className="min-h-[40px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                I Understand
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Global Maintenance Mode Overlay for Non-Admin Users */}
+      {appConfig?.maintenanceMode && profile.role !== 'admin' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#090E1A]/95 p-6 text-center">
+          <div className="w-full max-w-md rounded-2xl bg-[#111827] border border-slate-800 p-7 space-y-4 shadow-2xl">
+            <div className="w-12 h-12 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <h2 className="font-display font-bold text-xl text-white">
+              Scheduled Maintenance
+            </h2>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {appConfig.maintenanceNotice ||
+                'Pulse is currently undergoing maintenance by the system administrator. Please check back shortly.'}
+            </p>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="min-h-[42px] px-5 rounded-xl border border-slate-700 text-xs font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Chat Wallpaper Picker Modal */}
@@ -2077,6 +2327,8 @@ export default function App() {
           onSignOut={handleSignOut}
         />
       )}
+
+      <OfflineIndicator />
 
       {/* Lightweight Action Toast */}
       {toast && (

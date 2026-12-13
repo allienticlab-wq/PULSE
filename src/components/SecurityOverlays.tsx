@@ -281,6 +281,8 @@ interface ReportContactModalProps {
   targetUserId: number | null;
   conversationId: number;
   contactName: string;
+  messageId?: number | null;
+  messagePreview?: string | null;
   onClose: () => void;
   onReported: (blocked: boolean) => void;
 }
@@ -298,12 +300,14 @@ export function ReportContactModal({
   targetUserId,
   conversationId,
   contactName,
+  messageId = null,
+  messagePreview = null,
   onClose,
   onReported,
 }: ReportContactModalProps) {
   const [reason, setReason] = useState<SafetyReportReason>('spam');
   const [details, setDetails] = useState('');
-  const [alsoBlock, setAlsoBlock] = useState(true);
+  const [alsoBlock, setAlsoBlock] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -319,6 +323,7 @@ export function ReportContactModal({
         body: JSON.stringify({
           targetUserId,
           conversationId,
+          messageId,
           reason,
           details: details.trim(),
           alsoBlock,
@@ -347,7 +352,7 @@ export function ReportContactModal({
           <div className="flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400" />
             <h3 className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
-              Report {contactName}
+              {messageId ? `Report message from ${contactName}` : `Report ${contactName}`}
             </h3>
           </div>
           <button
@@ -362,8 +367,17 @@ export function ReportContactModal({
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Tell us what happened. Your report is confidential and the contact will not be notified.
+            Tell us what happened. Your report is delivered directly to the admin safety queue and the contact will not be notified.
           </p>
+
+          {messagePreview && (
+            <div className="rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/60 dark:bg-rose-500/10 px-3 py-2 text-xs text-slate-700 dark:text-slate-200">
+              <span className="font-semibold text-rose-700 dark:text-rose-300 block mb-0.5">
+                Reported message:
+              </span>
+              <span className="line-clamp-3 break-words">“{messagePreview}”</span>
+            </div>
+          )}
 
           <div className="space-y-1.5">
             {REPORT_REASONS.map((opt) => (

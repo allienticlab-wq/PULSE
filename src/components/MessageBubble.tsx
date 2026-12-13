@@ -4,6 +4,7 @@ import {
   CheckCheck,
   Clock,
   CornerUpLeft,
+  Flag,
   Forward,
   Lock,
   MoreHorizontal,
@@ -37,6 +38,7 @@ interface MessageBubbleProps {
   onVotePoll: (pollId: number, optionId: number) => void;
   onStartDmWithUser?: (userId: number) => void;
   onJumpToMessage?: (msgId: number) => void;
+  onReportMessage?: (msg: MessageDTO) => void;
 }
 
 export function MessageTick({
@@ -146,6 +148,7 @@ export function MessageBubble({
   onVotePoll,
   onStartDmWithUser,
   onJumpToMessage,
+  onReportMessage,
 }: MessageBubbleProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -443,6 +446,19 @@ export function MessageBubble({
                     )}
                     <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
                   </>
+                )}
+                {!isOwn && !isDeleted && onReportMessage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onReportMessage(message);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-amber-50 dark:hover:bg-amber-500/10 flex items-center gap-2.5 text-amber-700 dark:text-amber-300 cursor-pointer"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    <span>Report message</span>
+                  </button>
                 )}
                 <button
                   type="button"

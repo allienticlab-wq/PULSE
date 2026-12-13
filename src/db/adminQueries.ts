@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
-import { and, count, desc, eq, gt, ilike, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gt, ilike, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   adminAuditLogs,
   authSessions,
+  callParticipants,
+  calls,
   channels,
   channelSubscribers,
   conversationMembers,
@@ -13,6 +15,7 @@ import {
   messages,
   safetyReports,
   statusStories,
+  systemAnnouncements,
   systemSettings,
   users,
 } from './schema.ts';
@@ -23,14 +26,20 @@ import {
   type ResolvedSmtpConfig,
 } from '../lib/mailer.ts';
 import type {
+  AdminActiveCallDTO,
   AdminAuditLogDTO,
   AdminContentGroupDTO,
   AdminOverviewStatsDTO,
   AdminSafetyReportDTO,
   AdminUserRowDTO,
+  AnnouncementLevel,
+  PublicAppConfigDTO,
   SafetyReportReason,
+  SafetyReportSeverity,
   SmtpProviderPreset,
+  SystemAnnouncementDTO,
   SystemSettingsDTO,
+  TargetPlatform,
   UserProfile,
 } from '../shared/types.ts';
 
@@ -382,6 +391,20 @@ export async function getResolvedSmtpConfig(): Promise<{
   return { settings, smtp };
 }
 
+export function sanitizeHttpUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Download URL must use http:// or https://');
+    }
+    return parsed.toString().slice(0, 500);
+  } catch {
+    throw new Error('Download URL must be a valid http:// or https:// address.');
+  }
+}
+
 export function mapSystemSettingsDTO(
   row: typeof systemSettings.$inferSelect,
 ): SystemSettingsDTO {
@@ -390,8 +413,17 @@ export function mapSystemSettingsDTO(
     appName: row.appName,
     appDomain: row.appDomain,
     registrationOpen: row.registrationOpen,
+    maintenanceMode: row.maintenanceMode,
     maintenanceNotice: row.maintenanceNotice,
+    callsEnabled: row.callsEnabled,
+    groupsEnabled: row.groupsEnabled,
+    storiesEnabled: row.storiesEnabled,
+    channelsEnabled: row.channelsEnabled,
+    mediaUploadsEnabled: row.mediaUploadsEnabled,
     maxUploadMb: row.maxUploadMb,
+    androidMinVersion: row.androidMinVersion,
+    androidDownloadUrl: row.androidDownloadUrl,
+    webPushEnabled: row.webPushEnabled,
     smtpProvider: (row.smtpProvider as SmtpProviderPreset) || 'zoho_in',
     smtpHost: row.smtpHost,
     smtpPort: row.smtpPort,
@@ -403,6 +435,153 @@ export function mapSystemSettingsDTO(
     smtpFromEmail: row.smtpFromEmail,
     updatedAt: toIso(row.updatedAt),
   };
+}
+
+export async function listSystemAnnouncements(onlyActive = false): Promise<SystemAnnouncementDTO[]> {
+  const rows = await db
+    .select({
+      ann: systemAnnouncements,
+      authorName: users.displayName,
+    })
+    .from(systemAnnouncements)
+    .leftJoin(users, eq(systemAnnouncements.createdBy, users.id))
+    .where(onlyActive ? eq(systemAnnouncements.active, true) : undefined)
+    .orderBy(desc(systemAnnouncements.createdAt))
+    .limit(50);
+
+  return rows.map((r) => ({
+    id: r.ann.id,
+    title: r.ann.title,
+    body: r.ann.body,
+    level: (r.ann.level as AnnouncementLevel) || 'info',
+    targetPlatform: (r.ann.targetPlatform as TargetPlatform) || 'all',
+    active: r.ann.active,
+    createdByName: r.authorName ?? 'Administrator',
+    createdAt: toIso(r.ann.createdAt),
+  }));
+}
+
+export async function getPublicAppConfig(): Promise<PublicAppConfigDTO> {
+  const [settings, activeAnnouncements] = await Promise.all([
+    getSystemSettingsRow(),
+    listSystemAnnouncements(true),
+  ]);
+  return {
+    appName: settings.appName,
+    appDomain: settings.appDomain,
+    registrationOpen: settings.registrationOpen,
+    maintenanceMode: settings.maintenanceMode,
+    maintenanceNotice: settings.maintenanceNotice,
+    callsEnabled: settings.callsEnabled,
+    groupsEnabled: settings.groupsEnabled,
+    storiesEnabled: settings.storiesEnabled,
+    channelsEnabled: settings.channelsEnabled,
+    mediaUploadsEnabled: settings.mediaUploadsEnabled,
+    maxUploadMb: settings.maxUploadMb,
+    androidMinVersion: settings.androidMinVersion,
+    androidDownloadUrl: settings.androidDownloadUrl,
+    webPushEnabled: settings.webPushEnabled,
+    announcements: activeAnnouncements,
+  };
+}
+
+export async function createSystemAnnouncement(
+  adminId: number,
+  input: {
+    title: string;
+    body: string;
+    level?: AnnouncementLevel;
+    targetPlatform?: TargetPlatform;
+  },
+): Promise<SystemAnnouncementDTO> {
+  const title = input.title.trim().slice(0, 120);
+  const body = input.body.trim().slice(0, 500);
+  if (!title || !body) {
+    throw new Error('Announcement title and message body are required.');
+  }
+  const level: AnnouncementLevel =
+    input.level === 'warning' || input.level === 'critical' ? input.level : 'info';
+  const targetPlatform: TargetPlatform =
+    input.targetPlatform === 'web' || input.targetPlatform === 'android'
+      ? input.targetPlatform
+      : 'all';
+
+  const [created] = await db
+    .insert(systemAnnouncements)
+    .values({
+      title,
+      body,
+      level,
+      targetPlatform,
+      active: true,
+      createdBy: adminId,
+    })
+    .returning();
+
+  await recordAdminAudit({
+    adminId,
+    action: 'announcement.created',
+    targetType: 'announcement',
+    targetId: created.id,
+    summary: `Published ${level} announcement "${title}" (${targetPlatform})`,
+  });
+
+  const [author] = await db
+    .select({ displayName: users.displayName })
+    .from(users)
+    .where(eq(users.id, adminId))
+    .limit(1);
+
+  return {
+    id: created.id,
+    title: created.title,
+    body: created.body,
+    level: created.level as AnnouncementLevel,
+    targetPlatform: created.targetPlatform as TargetPlatform,
+    active: created.active,
+    createdByName: author?.displayName ?? 'Administrator',
+    createdAt: toIso(created.createdAt),
+  };
+}
+
+export async function toggleSystemAnnouncement(
+  adminId: number,
+  announcementId: number,
+  active: boolean,
+): Promise<void> {
+  const [updated] = await db
+    .update(systemAnnouncements)
+    .set({ active })
+    .where(eq(systemAnnouncements.id, announcementId))
+    .returning();
+  if (!updated) throw new Error('Announcement not found.');
+
+  await recordAdminAudit({
+    adminId,
+    action: 'announcement.toggled',
+    targetType: 'announcement',
+    targetId: announcementId,
+    summary: `${active ? 'Activated' : 'Paused'} announcement "${updated.title}"`,
+  });
+}
+
+export async function deleteSystemAnnouncement(
+  adminId: number,
+  announcementId: number,
+): Promise<void> {
+  const [deleted] = await db
+    .delete(systemAnnouncements)
+    .where(eq(systemAnnouncements.id, announcementId))
+    .returning();
+  if (!deleted) throw new Error('Announcement not found.');
+
+  await recordAdminAudit({
+    adminId,
+    action: 'announcement.deleted',
+    targetType: 'announcement',
+    targetId: announcementId,
+    summary: `Deleted announcement "${deleted.title}"`,
+  });
 }
 
 export async function recordAdminAudit(input: {
@@ -427,8 +606,17 @@ export async function updateSystemSettings(
     appName?: string;
     appDomain?: string;
     registrationOpen?: boolean;
+    maintenanceMode?: boolean;
     maintenanceNotice?: string;
+    callsEnabled?: boolean;
+    groupsEnabled?: boolean;
+    storiesEnabled?: boolean;
+    channelsEnabled?: boolean;
+    mediaUploadsEnabled?: boolean;
     maxUploadMb?: number;
+    androidMinVersion?: string;
+    androidDownloadUrl?: string;
+    webPushEnabled?: boolean;
     smtpProvider?: SmtpProviderPreset;
     smtpHost?: string;
     smtpPort?: number;
@@ -446,20 +634,34 @@ export async function updateSystemSettings(
     updatedAt: new Date(),
   };
 
-  if (patch.appName !== undefined) updates.appName = patch.appName.trim() || 'Pulse';
+  if (patch.appName !== undefined) updates.appName = patch.appName.trim().slice(0, 60) || 'Pulse';
   if (patch.appDomain !== undefined) {
     updates.appDomain = patch.appDomain
       .trim()
       .replace(/^https?:\/\//, '')
-      .replace(/\/+$/, '');
+      .replace(/\/+$/, '')
+      .slice(0, 120);
   }
   if (patch.registrationOpen !== undefined) updates.registrationOpen = patch.registrationOpen;
+  if (patch.maintenanceMode !== undefined) updates.maintenanceMode = patch.maintenanceMode;
   if (patch.maintenanceNotice !== undefined) {
     updates.maintenanceNotice = patch.maintenanceNotice.trim().slice(0, 280);
   }
+  if (patch.callsEnabled !== undefined) updates.callsEnabled = patch.callsEnabled;
+  if (patch.groupsEnabled !== undefined) updates.groupsEnabled = patch.groupsEnabled;
+  if (patch.storiesEnabled !== undefined) updates.storiesEnabled = patch.storiesEnabled;
+  if (patch.channelsEnabled !== undefined) updates.channelsEnabled = patch.channelsEnabled;
+  if (patch.mediaUploadsEnabled !== undefined) updates.mediaUploadsEnabled = patch.mediaUploadsEnabled;
   if (patch.maxUploadMb !== undefined) {
     updates.maxUploadMb = Math.min(Math.max(Math.round(patch.maxUploadMb), 1), 100);
   }
+  if (patch.androidMinVersion !== undefined) {
+    updates.androidMinVersion = patch.androidMinVersion.trim().slice(0, 32) || '1.0.0';
+  }
+  if (patch.androidDownloadUrl !== undefined) {
+    updates.androidDownloadUrl = sanitizeHttpUrl(patch.androidDownloadUrl);
+  }
+  if (patch.webPushEnabled !== undefined) updates.webPushEnabled = patch.webPushEnabled;
   if (patch.smtpProvider !== undefined) updates.smtpProvider = patch.smtpProvider;
   if (patch.smtpHost !== undefined) updates.smtpHost = patch.smtpHost.trim();
   if (patch.smtpPort !== undefined) updates.smtpPort = patch.smtpPort;
@@ -491,7 +693,7 @@ export async function updateSystemSettings(
     targetType: 'system',
     summary: isSmtpEdit
       ? `Updated SMTP delivery (${updated.smtpHost}:${updated.smtpPort})`
-      : `Updated platform settings (${updated.appDomain})`,
+      : `Updated platform & app controls (maintenance=${updated.maintenanceMode ? 'ON' : 'OFF'}, calls=${updated.callsEnabled ? 'ON' : 'OFF'})`,
   });
 
   return mapSystemSettingsDTO(updated);
@@ -502,29 +704,44 @@ export async function getAdminOverviewStats(
   onlineUserIds: Set<number>,
 ): Promise<AdminOverviewStatsDTO> {
   const now = new Date();
+  const since24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
   const [
     [totalUsersRow],
     [adminCountRow],
     [suspendedRow],
+    [warnedRow],
     [totalConvsRow],
     [totalGroupsRow],
     [totalChannelsRow],
     [totalMessagesRow],
+    [messages24hRow],
     [activeStoriesRow],
+    [activeCallsRow],
     [openReportsRow],
+    [totalReportsRow],
     [mediaAggRow],
     [activeSessionsRow],
-    { smtp },
+    { settings, smtp },
   ] = await Promise.all([
     db.select({ cnt: count() }).from(users),
     db.select({ cnt: count() }).from(users).where(eq(users.role, 'admin')),
     db.select({ cnt: count() }).from(users).where(eq(users.isSuspended, true)),
+    db.select({ cnt: count() }).from(users).where(gt(users.warningCount, 0)),
     db.select({ cnt: count() }).from(conversations),
     db.select({ cnt: count() }).from(conversations).where(eq(conversations.type, 'group')),
     db.select({ cnt: count() }).from(channels),
     db.select({ cnt: count() }).from(messages),
+    db.select({ cnt: count() }).from(messages).where(gt(messages.createdAt, since24h)),
     db.select({ cnt: count() }).from(statusStories).where(gt(statusStories.expiresAt, now)),
-    db.select({ cnt: count() }).from(safetyReports).where(eq(safetyReports.status, 'open')),
+    db
+      .select({ cnt: count() })
+      .from(calls)
+      .where(inArray(calls.status, ['ringing', 'active'])),
+    db
+      .select({ cnt: count() })
+      .from(safetyReports)
+      .where(inArray(safetyReports.status, ['open', 'submitted'])),
+    db.select({ cnt: count() }).from(safetyReports),
     db
       .select({
         cnt: count(),
@@ -542,24 +759,29 @@ export async function getAdminOverviewStats(
     totalUsers: totalUsersRow?.cnt ?? 0,
     adminCount: adminCountRow?.cnt ?? 0,
     suspendedUsers: suspendedRow?.cnt ?? 0,
+    warnedUsers: warnedRow?.cnt ?? 0,
     onlineUsers: onlineUserIds.size,
     totalConversations: totalConvsRow?.cnt ?? 0,
     totalGroups: totalGroupsRow?.cnt ?? 0,
     totalChannels: totalChannelsRow?.cnt ?? 0,
     totalMessages: totalMessagesRow?.cnt ?? 0,
+    messagesLast24h: messages24hRow?.cnt ?? 0,
     activeStories: activeStoriesRow?.cnt ?? 0,
+    activeCalls: activeCallsRow?.cnt ?? 0,
     openReports: openReportsRow?.cnt ?? 0,
+    totalReports: totalReportsRow?.cnt ?? 0,
     totalMediaFiles: mediaAggRow?.cnt ?? 0,
     totalMediaBytes: Number(mediaAggRow?.bytes ?? 0),
     activeSessions: activeSessionsRow?.cnt ?? 0,
     smtpConfigured: smtp.configured,
+    maintenanceMode: settings.maintenanceMode,
     uptimeSec: Math.floor(process.uptime()),
   };
 }
 
 export async function listAdminUsers(
   search: string,
-  filter: 'all' | 'admins' | 'suspended' | 'online',
+  filter: 'all' | 'admins' | 'suspended' | 'online' | 'warned',
   onlineUserIds: Set<number>,
 ): Promise<AdminUserRowDTO[]> {
   const trimmed = search.trim();
@@ -577,6 +799,7 @@ export async function listAdminUsers(
   }
   if (filter === 'admins') conditions.push(eq(users.role, 'admin'));
   if (filter === 'suspended') conditions.push(eq(users.isSuspended, true));
+  if (filter === 'warned') conditions.push(gt(users.warningCount, 0));
 
   const userRows = await db
     .select()
@@ -586,7 +809,7 @@ export async function listAdminUsers(
     .limit(200);
 
   const now = new Date();
-  const [msgCounts, sessionCounts] = await Promise.all([
+  const [msgCounts, sessionCounts, reportCounts] = await Promise.all([
     db
       .select({ userId: messages.senderId, cnt: count() })
       .from(messages)
@@ -596,10 +819,19 @@ export async function listAdminUsers(
       .from(authSessions)
       .where(and(isNull(authSessions.revokedAt), gt(authSessions.expiresAt, now)))
       .groupBy(authSessions.userId),
+    db
+      .select({ userId: safetyReports.targetUserId, cnt: count() })
+      .from(safetyReports)
+      .groupBy(safetyReports.targetUserId),
   ]);
 
   const msgMap = new Map(msgCounts.map((r) => [r.userId, r.cnt]));
   const sessMap = new Map(sessionCounts.map((r) => [r.userId, r.cnt]));
+  const repMap = new Map(
+    reportCounts
+      .filter((r): r is { userId: number; cnt: number } => r.userId !== null)
+      .map((r) => [r.userId, r.cnt]),
+  );
 
   const mapped: AdminUserRowDTO[] = userRows.map((row) => ({
     id: row.id,
@@ -610,6 +842,10 @@ export async function listAdminUsers(
     avatarUrl: row.avatarUrl ?? null,
     role: row.role === 'admin' ? 'admin' : 'user',
     isSuspended: row.isSuspended,
+    suspendedReason: row.suspendedReason ?? '',
+    warningCount: row.warningCount ?? 0,
+    lastWarningMessage: row.lastWarningMessage ?? '',
+    reportCount: repMap.get(row.id) ?? 0,
     onboarded: row.onboarded,
     online: onlineUserIds.has(row.id),
     twoStepEnabled: row.twoStepEnabled,
@@ -628,7 +864,7 @@ export async function listAdminUsers(
 export async function adminUpdateUser(
   adminId: number,
   targetUserId: number,
-  patch: { role?: 'admin' | 'user'; isSuspended?: boolean },
+  patch: { role?: 'admin' | 'user'; isSuspended?: boolean; suspendedReason?: string },
 ): Promise<typeof users.$inferSelect> {
   if (adminId === targetUserId) {
     if (patch.role === 'user') {
@@ -644,7 +880,12 @@ export async function adminUpdateUser(
 
   const updates: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
   if (patch.role !== undefined) updates.role = patch.role;
-  if (patch.isSuspended !== undefined) updates.isSuspended = patch.isSuspended;
+  if (patch.isSuspended !== undefined) {
+    updates.isSuspended = patch.isSuspended;
+    updates.suspendedReason = patch.isSuspended
+      ? (patch.suspendedReason ?? 'Suspended by administrator').trim().slice(0, 240)
+      : '';
+  }
 
   const [updated] = await db
     .update(users)
@@ -659,7 +900,11 @@ export async function adminUpdateUser(
   const summaryParts: string[] = [];
   if (patch.role !== undefined) summaryParts.push(`role -> ${patch.role}`);
   if (patch.isSuspended !== undefined) {
-    summaryParts.push(patch.isSuspended ? 'suspended account' : 'reactivated account');
+    summaryParts.push(
+      patch.isSuspended
+        ? `suspended account${updated.suspendedReason ? ` (${updated.suspendedReason})` : ''}`
+        : 'reactivated account',
+    );
   }
 
   await recordAdminAudit({
@@ -671,6 +916,43 @@ export async function adminUpdateUser(
   });
 
   return updated;
+}
+
+export async function adminWarnUser(
+  adminId: number,
+  targetUserId: number,
+  message: string,
+): Promise<{ user: typeof users.$inferSelect; warningMessage: string }> {
+  if (adminId === targetUserId) {
+    throw new Error('You cannot issue a warning to your own admin account.');
+  }
+  const cleanMsg = message.trim().slice(0, 400);
+  if (!cleanMsg) {
+    throw new Error('Warning message is required.');
+  }
+  const existing = await db.select().from(users).where(eq(users.id, targetUserId)).limit(1);
+  if (existing.length === 0) throw new Error('User not found.');
+
+  const nextCount = (existing[0].warningCount ?? 0) + 1;
+  const [updated] = await db
+    .update(users)
+    .set({
+      warningCount: nextCount,
+      lastWarningMessage: cleanMsg,
+      updatedAt: new Date(),
+    })
+    .where(eq(users.id, targetUserId))
+    .returning();
+
+  await recordAdminAudit({
+    adminId,
+    action: 'user.warned',
+    targetType: 'user',
+    targetId: targetUserId,
+    summary: `Issued warning #${nextCount} to ${updated.email}: "${cleanMsg.slice(0, 120)}"`,
+  });
+
+  return { user: updated, warningMessage: cleanMsg };
 }
 
 export async function adminDeleteUser(adminId: number, targetUserId: number): Promise<void> {
@@ -690,24 +972,48 @@ export async function adminDeleteUser(adminId: number, targetUserId: number): Pr
   });
 }
 
-export async function listAdminSafetyReports(
-  statusFilter: 'all' | 'open' | 'resolved' | 'dismissed',
+async function hydrateSafetyReports(
+  reportRows: (typeof safetyReports.$inferSelect)[],
 ): Promise<AdminSafetyReportDTO[]> {
-  const reportRows = await db
-    .select()
-    .from(safetyReports)
-    .where(statusFilter !== 'all' ? eq(safetyReports.status, statusFilter) : undefined)
-    .orderBy(desc(safetyReports.createdAt))
-    .limit(100);
-
   if (reportRows.length === 0) return [];
 
-  const userRows = await db.select().from(users);
+  const msgIds = reportRows
+    .map((r) => r.messageId)
+    .filter((id): id is number => id !== null);
+
+  const [userRows, msgRows, targetCounts] = await Promise.all([
+    db.select().from(users),
+    msgIds.length > 0
+      ? db
+          .select({
+            id: messages.id,
+            body: messages.body,
+            type: messages.type,
+            deletedForEveryoneAt: messages.deletedForEveryoneAt,
+          })
+          .from(messages)
+          .where(inArray(messages.id, msgIds))
+      : Promise.resolve([]),
+    db
+      .select({ targetUserId: safetyReports.targetUserId, cnt: count() })
+      .from(safetyReports)
+      .groupBy(safetyReports.targetUserId),
+  ]);
+
   const userMap = new Map(userRows.map((u) => [u.id, u]));
+  const msgMap = new Map(msgRows.map((m) => [m.id, m]));
+  const targetCountMap = new Map(
+    targetCounts
+      .filter((t): t is { targetUserId: number; cnt: number } => t.targetUserId !== null)
+      .map((t) => [t.targetUserId, t.cnt]),
+  );
 
   return reportRows.map((r) => {
     const reporter = userMap.get(r.reporterId);
     const target = r.targetUserId !== null ? userMap.get(r.targetUserId) : undefined;
+    const resolver = r.resolvedBy !== null ? userMap.get(r.resolvedBy) : undefined;
+    const msg = r.messageId !== null ? msgMap.get(r.messageId) : undefined;
+    const normalizedStatus = r.status === 'submitted' ? 'open' : r.status;
     return {
       id: r.id,
       reporterId: r.reporterId,
@@ -717,22 +1023,85 @@ export async function listAdminSafetyReports(
       targetName: target?.displayName ?? 'Unknown',
       targetEmail: target?.email ?? '',
       targetSuspended: target?.isSuspended ?? false,
+      targetWarningCount: target?.warningCount ?? 0,
+      targetReportCount: r.targetUserId !== null ? (targetCountMap.get(r.targetUserId) ?? 1) : 0,
       conversationId: r.conversationId ?? null,
       messageId: r.messageId ?? null,
+      messagePreview: msg
+        ? msg.deletedForEveryoneAt
+          ? 'This message was removed'
+          : (msg.body || `[${msg.type}]`).slice(0, 240)
+        : null,
+      messageDeleted: Boolean(msg?.deletedForEveryoneAt),
       reason: r.reason as SafetyReportReason,
+      severity: (r.severity as SafetyReportSeverity) || 'medium',
       details: r.details,
-      status: (r.status as 'open' | 'resolved' | 'dismissed') || 'open',
+      status: (normalizedStatus as 'open' | 'resolved' | 'dismissed') || 'open',
+      adminNotes: r.adminNotes ?? '',
+      resolutionAction: r.resolutionAction ?? '',
+      resolvedByName: resolver?.displayName ?? null,
+      resolvedAt: r.resolvedAt ? toIso(r.resolvedAt) : null,
       createdAt: toIso(r.createdAt),
     };
   });
 }
 
+export async function getAdminSafetyReportById(
+  reportId: number,
+): Promise<AdminSafetyReportDTO | null> {
+  const rows = await db
+    .select()
+    .from(safetyReports)
+    .where(eq(safetyReports.id, reportId))
+    .limit(1);
+  if (rows.length === 0) return null;
+  const hydrated = await hydrateSafetyReports(rows);
+  return hydrated[0] ?? null;
+}
+
+export async function listAdminSafetyReports(
+  statusFilter: 'all' | 'open' | 'resolved' | 'dismissed',
+  severityFilter?: 'all' | SafetyReportSeverity,
+): Promise<AdminSafetyReportDTO[]> {
+  const conditions = [];
+  if (statusFilter === 'open') {
+    conditions.push(inArray(safetyReports.status, ['open', 'submitted']));
+  } else if (statusFilter !== 'all') {
+    conditions.push(eq(safetyReports.status, statusFilter));
+  }
+  if (severityFilter && severityFilter !== 'all') {
+    conditions.push(eq(safetyReports.severity, severityFilter));
+  }
+
+  const reportRows = await db
+    .select()
+    .from(safetyReports)
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(desc(safetyReports.createdAt))
+    .limit(150);
+
+  return hydrateSafetyReports(reportRows);
+}
+
 export async function adminUpdateSafetyReport(
   adminId: number,
   reportId: number,
-  status: 'open' | 'resolved' | 'dismissed',
-  suspendTarget?: boolean,
-): Promise<{ targetUserId: number | null }> {
+  input: {
+    status?: 'open' | 'resolved' | 'dismissed';
+    severity?: SafetyReportSeverity;
+    adminNotes?: string;
+    suspendTarget?: boolean;
+    suspendReason?: string;
+    warnTarget?: boolean;
+    warningMessage?: string;
+    deleteReportedMessage?: boolean;
+  },
+): Promise<{
+  report: AdminSafetyReportDTO;
+  suspendedTargetId: number | null;
+  warnedTarget: { userId: number; message: string; warningCount: number } | null;
+  deletedMessage: { messageId: number; conversationId: number } | null;
+}> {
   const existing = await db
     .select()
     .from(safetyReports)
@@ -740,24 +1109,171 @@ export async function adminUpdateSafetyReport(
     .limit(1);
   if (existing.length === 0) throw new Error('Safety report not found.');
 
-  await db.update(safetyReports).set({ status }).where(eq(safetyReports.id, reportId));
+  const row = existing[0];
+  const nextStatus = input.status ?? ((row.status === 'submitted' ? 'open' : row.status) as 'open' | 'resolved' | 'dismissed');
+  const actions: string[] = [];
 
   let suspendedTargetId: number | null = null;
-  const targetUserId = existing[0].targetUserId;
-  if (suspendTarget && targetUserId !== null && targetUserId !== adminId) {
-    await adminUpdateUser(adminId, targetUserId, { isSuspended: true });
-    suspendedTargetId = targetUserId;
+  let warnedTarget: { userId: number; message: string; warningCount: number } | null = null;
+  let deletedMessage: { messageId: number; conversationId: number } | null = null;
+
+  if (input.warnTarget && row.targetUserId !== null && row.targetUserId !== adminId) {
+    const msg =
+      input.warningMessage?.trim() ||
+      `Official safety warning regarding report #${reportId} (${row.reason}). Repeated violations may result in suspension.`;
+    const res = await adminWarnUser(adminId, row.targetUserId, msg);
+    warnedTarget = {
+      userId: row.targetUserId,
+      message: res.warningMessage,
+      warningCount: res.user.warningCount,
+    };
+    actions.push('warned user');
   }
+
+  if (input.deleteReportedMessage && row.messageId !== null) {
+    const [msgRow] = await db
+      .select({ id: messages.id, conversationId: messages.conversationId })
+      .from(messages)
+      .where(eq(messages.id, row.messageId))
+      .limit(1);
+    if (msgRow) {
+      await db
+        .update(messages)
+        .set({
+          body: '',
+          deletedForEveryoneAt: new Date(),
+        })
+        .where(eq(messages.id, msgRow.id));
+      deletedMessage = { messageId: msgRow.id, conversationId: msgRow.conversationId };
+      actions.push('deleted message');
+    }
+  }
+
+  if (input.suspendTarget && row.targetUserId !== null && row.targetUserId !== adminId) {
+    await adminUpdateUser(adminId, row.targetUserId, {
+      isSuspended: true,
+      suspendedReason:
+        input.suspendReason?.trim() || `Suspended via safety report #${reportId} (${row.reason})`,
+    });
+    suspendedTargetId = row.targetUserId;
+    actions.push('suspended user');
+  }
+
+  const updates: Partial<typeof safetyReports.$inferInsert> = {
+    status: nextStatus,
+  };
+  if (input.severity) updates.severity = input.severity;
+  if (input.adminNotes !== undefined) {
+    updates.adminNotes = input.adminNotes.trim().slice(0, 1000);
+  }
+  if (actions.length > 0) {
+    updates.resolutionAction = actions.join(', ');
+  }
+  if (nextStatus === 'resolved' || nextStatus === 'dismissed') {
+    updates.resolvedBy = adminId;
+    updates.resolvedAt = new Date();
+  } else if (nextStatus === 'open') {
+    updates.resolvedBy = null;
+    updates.resolvedAt = null;
+  }
+
+  await db.update(safetyReports).set(updates).where(eq(safetyReports.id, reportId));
 
   await recordAdminAudit({
     adminId,
     action: 'report.updated',
     targetType: 'safety_report',
     targetId: reportId,
-    summary: `Marked safety report #${reportId} as ${status}${suspendTarget ? ' and suspended user' : ''}`,
+    summary: `Report #${reportId} -> ${nextStatus}${actions.length > 0 ? ` (${actions.join(', ')})` : ''}`,
   });
 
-  return { targetUserId: suspendedTargetId };
+  const hydrated = await getAdminSafetyReportById(reportId);
+  if (!hydrated) throw new Error('Safety report not found after update.');
+
+  return {
+    report: hydrated,
+    suspendedTargetId,
+    warnedTarget,
+    deletedMessage,
+  };
+}
+
+export async function listAdminActiveCalls(): Promise<AdminActiveCallDTO[]> {
+  const activeCallRows = await db
+    .select()
+    .from(calls)
+    .where(inArray(calls.status, ['ringing', 'active']))
+    .orderBy(desc(calls.startedAt))
+    .limit(50);
+
+  if (activeCallRows.length === 0) return [];
+
+  const convIds = Array.from(new Set(activeCallRows.map((c) => c.conversationId)));
+  const initIds = Array.from(new Set(activeCallRows.map((c) => c.initiatorId)));
+  const callIds = activeCallRows.map((c) => c.id);
+
+  const [convRows, userRows, partCounts] = await Promise.all([
+    db
+      .select({ id: conversations.id, title: conversations.title, type: conversations.type })
+      .from(conversations)
+      .where(inArray(conversations.id, convIds)),
+    db
+      .select({ id: users.id, displayName: users.displayName })
+      .from(users)
+      .where(inArray(users.id, initIds)),
+    db
+      .select({ callId: callParticipants.callId, cnt: count() })
+      .from(callParticipants)
+      .where(and(inArray(callParticipants.callId, callIds), isNull(callParticipants.leftAt)))
+      .groupBy(callParticipants.callId),
+  ]);
+
+  const convMap = new Map(convRows.map((c) => [c.id, c]));
+  const userMap = new Map(userRows.map((u) => [u.id, u.displayName]));
+  const partMap = new Map(partCounts.map((p) => [p.callId, p.cnt]));
+
+  return activeCallRows.map((c) => {
+    const conv = convMap.get(c.conversationId);
+    return {
+      id: c.id,
+      conversationId: c.conversationId,
+      conversationTitle:
+        conv?.title || (conv?.type === 'group' ? `Group #${c.conversationId}` : `Direct Chat #${c.conversationId}`),
+      kind: c.kind === 'video' ? 'video' : 'voice',
+      status: c.status === 'active' ? 'active' : 'ringing',
+      initiatorName: userMap.get(c.initiatorId) ?? 'Unknown',
+      participantCount: partMap.get(c.id) ?? 1,
+      startedAt: toIso(c.startedAt),
+    };
+  });
+}
+
+export async function adminForceEndCall(
+  adminId: number,
+  callId: number,
+): Promise<{ callId: number; conversationId: number }> {
+  const [existing] = await db.select().from(calls).where(eq(calls.id, callId)).limit(1);
+  if (!existing) throw new Error('Call not found.');
+
+  const now = new Date();
+  await db
+    .update(calls)
+    .set({ status: 'ended', endedAt: now })
+    .where(eq(calls.id, callId));
+  await db
+    .update(callParticipants)
+    .set({ leftAt: now })
+    .where(and(eq(callParticipants.callId, callId), isNull(callParticipants.leftAt)));
+
+  await recordAdminAudit({
+    adminId,
+    action: 'call.force_ended',
+    targetType: 'call',
+    targetId: callId,
+    summary: `Force-ended ${existing.kind} call #${callId} in conversation #${existing.conversationId}`,
+  });
+
+  return { callId, conversationId: existing.conversationId };
 }
 
 export async function listAdminContentGroups(): Promise<AdminContentGroupDTO[]> {

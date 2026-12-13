@@ -26,6 +26,9 @@ export const users = pgTable('users', {
   chatWallpaper: text('chat_wallpaper').default('default').notNull(),
   role: text('role').default('user').notNull(), // 'admin' | 'user'
   isSuspended: boolean('is_suspended').default(false).notNull(),
+  suspendedReason: text('suspended_reason').default('').notNull(),
+  warningCount: integer('warning_count').default(0).notNull(),
+  lastWarningMessage: text('last_warning_message').default('').notNull(),
   onboarded: boolean('onboarded').default(false).notNull(),
   twoStepPinHash: text('two_step_pin_hash'),
   twoStepHint: text('two_step_hint'),
@@ -569,12 +572,18 @@ export const safetyReports = pgTable(
     messageId: integer('message_id').references(() => messages.id, { onDelete: 'set null' }),
     reason: text('reason').notNull(),
     details: text('details').default('').notNull(),
-    status: text('status').default('submitted').notNull(),
+    severity: text('severity').default('medium').notNull(), // 'low' | 'medium' | 'high' | 'critical'
+    status: text('status').default('open').notNull(), // 'open' | 'resolved' | 'dismissed'
+    adminNotes: text('admin_notes').default('').notNull(),
+    resolutionAction: text('resolution_action').default('').notNull(),
+    resolvedBy: integer('resolved_by').references(() => users.id, { onDelete: 'set null' }),
+    resolvedAt: timestamp('resolved_at'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
     index('safety_reports_reporter_idx').on(table.reporterId),
     index('safety_reports_target_idx').on(table.targetUserId),
+    index('safety_reports_status_idx').on(table.status),
   ],
 );
 
@@ -773,9 +782,18 @@ export const systemSettings = pgTable('system_settings', {
   appName: text('app_name').default('Pulse').notNull(),
   appDomain: text('app_domain').default('pulse.xperiserv.in').notNull(),
   registrationOpen: boolean('registration_open').default(true).notNull(),
+  maintenanceMode: boolean('maintenance_mode').default(false).notNull(),
   maintenanceNotice: text('maintenance_notice').default('').notNull(),
+  callsEnabled: boolean('calls_enabled').default(true).notNull(),
+  groupsEnabled: boolean('groups_enabled').default(true).notNull(),
+  storiesEnabled: boolean('stories_enabled').default(true).notNull(),
+  channelsEnabled: boolean('channels_enabled').default(true).notNull(),
+  mediaUploadsEnabled: boolean('media_uploads_enabled').default(true).notNull(),
   maxUploadMb: integer('max_upload_mb').default(25).notNull(),
-  smtpProvider: text('smtp_provider').default('zoho_in').notNull(), // 'zoho_in' | 'zoho_com' | 'zoho_eu' | 'custom'
+  androidMinVersion: text('android_min_version').default('1.0.0').notNull(),
+  androidDownloadUrl: text('android_download_url').default('').notNull(),
+  webPushEnabled: boolean('web_push_enabled').default(true).notNull(),
+  smtpProvider: text('smtp_provider').default('zoho_in').notNull(), // 'zeptomail_in' | 'zeptomail_com' | 'zoho_in' | 'zoho_com' | 'zoho_eu' | 'custom'
   smtpHost: text('smtp_host').default('smtp.zoho.in').notNull(),
   smtpPort: integer('smtp_port').default(465).notNull(),
   smtpSecure: boolean('smtp_secure').default(true).notNull(),
@@ -786,6 +804,21 @@ export const systemSettings = pgTable('system_settings', {
   updatedBy: integer('updated_by').references(() => users.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+export const systemAnnouncements = pgTable(
+  'system_announcements',
+  {
+    id: serial('id').primaryKey(),
+    title: text('title').notNull(),
+    body: text('body').notNull(),
+    level: text('level').default('info').notNull(), // 'info' | 'warning' | 'critical'
+    targetPlatform: text('target_platform').default('all').notNull(), // 'all' | 'web' | 'android'
+    active: boolean('active').default(true).notNull(),
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('system_announcements_active_idx').on(table.active, table.createdAt)],
+);
 
 export const adminAuditLogs = pgTable(
   'admin_audit_logs',

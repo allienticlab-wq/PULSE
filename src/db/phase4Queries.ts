@@ -310,6 +310,13 @@ export async function createSafetyReport(input: {
   details?: string;
   alsoBlock?: boolean;
 }): Promise<{ id: number; blocked: boolean }> {
+  const initialSeverity =
+    input.reason === 'scam' || input.reason === 'harassment'
+      ? 'high'
+      : input.reason === 'impersonation'
+        ? 'medium'
+        : 'low';
+
   const [created] = await db
     .insert(safetyReports)
     .values({
@@ -318,8 +325,9 @@ export async function createSafetyReport(input: {
       conversationId: input.conversationId ?? null,
       messageId: input.messageId ?? null,
       reason: input.reason,
+      severity: initialSeverity,
       details: (input.details ?? '').trim().slice(0, 600),
-      status: 'submitted',
+      status: 'open',
     })
     .returning({ id: safetyReports.id });
 

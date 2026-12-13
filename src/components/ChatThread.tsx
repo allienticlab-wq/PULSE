@@ -105,6 +105,7 @@ interface ChatThreadProps {
   onOpenSafetyNumber?: () => void;
   onOpenWallpaperPicker?: () => void;
   onUnblockContact?: (userId: number) => void;
+  onReportMessage?: (msg: MessageDTO) => void;
 }
 
 export function ChatThread({
@@ -142,6 +143,7 @@ export function ChatThread({
   onOpenSafetyNumber,
   onOpenWallpaperPicker,
   onUnblockContact,
+  onReportMessage,
 }: ChatThreadProps) {
   const [replyTarget, setReplyTarget] = useState<MessageDTO | null>(null);
   const [editingMessage, setEditingMessage] = useState<MessageDTO | null>(null);
@@ -963,6 +965,7 @@ export function ChatThread({
                   onVotePoll={onVotePoll}
                   onStartDmWithUser={onStartDmWithUser}
                   onJumpToMessage={jumpToMessage}
+                  onReportMessage={onReportMessage}
                 />
               </div>
             );

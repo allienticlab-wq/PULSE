@@ -20,24 +20,33 @@ import {
 import {
   adminDeleteContentGroup,
   adminDeleteUser,
+  adminForceEndCall,
   adminUpdateSafetyReport,
   adminUpdateUser,
+  adminWarnUser,
   createAuthSession,
   createEmailOtp,
+  createSystemAnnouncement,
+  deleteSystemAnnouncement,
   findUserByUsername,
   getAdminOverviewStats,
+  getAdminSafetyReportById,
+  getPublicAppConfig,
   getResolvedSmtpConfig,
   getSystemSettingsRow,
+  listAdminActiveCalls,
   listAdminAuditLogs,
   listAdminContentGroups,
   listAdminSafetyReports,
   listAdminUsers,
+  listSystemAnnouncements,
   mapSystemSettingsDTO,
   purgeExpiredOtpAndSessions,
   recordAdminAudit,
   resolveSessionByToken,
   revokeAllUserSessions,
   revokeSessionByToken,
+  toggleSystemAnnouncement,
   updateSystemSettings,
   upsertUserByEmail,
   verifyEmailOtp,
@@ -347,14 +356,28 @@ const otpVerifySchema = z.object({
 const adminUserPatchSchema = z.object({
   role: z.enum(['admin', 'user']).optional(),
   isSuspended: z.boolean().optional(),
+  suspendedReason: z.string().max(240).optional(),
+});
+
+const adminWarnSchema = z.object({
+  message: z.string().trim().min(3, 'Enter a warning message.').max(400),
 });
 
 const adminSettingsPatchSchema = z.object({
   appName: z.string().trim().min(1).max(60).optional(),
   appDomain: z.string().trim().min(3).max(160).optional(),
   registrationOpen: z.boolean().optional(),
+  maintenanceMode: z.boolean().optional(),
   maintenanceNotice: z.string().max(280).optional(),
+  callsEnabled: z.boolean().optional(),
+  groupsEnabled: z.boolean().optional(),
+  storiesEnabled: z.boolean().optional(),
+  channelsEnabled: z.boolean().optional(),
+  mediaUploadsEnabled: z.boolean().optional(),
   maxUploadMb: z.number().int().min(1).max(100).optional(),
+  androidMinVersion: z.string().trim().min(1).max(32).optional(),
+  androidDownloadUrl: z.string().trim().max(500).optional(),
+  webPushEnabled: z.boolean().optional(),
   smtpProvider: z
     .enum(['zeptomail_in', 'zeptomail_com', 'zoho_in', 'zoho_com', 'zoho_eu', 'custom'])
     .optional(),
@@ -372,8 +395,25 @@ const adminSmtpTestSchema = z.object({
 });
 
 const adminReportPatchSchema = z.object({
-  status: z.enum(['open', 'resolved', 'dismissed']),
+  status: z.enum(['open', 'resolved', 'dismissed']).optional(),
+  severity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+  adminNotes: z.string().max(1000).optional(),
   suspendTarget: z.boolean().optional(),
+  suspendReason: z.string().max(240).optional(),
+  warnTarget: z.boolean().optional(),
+  warningMessage: z.string().max(400).optional(),
+  deleteReportedMessage: z.boolean().optional(),
+});
+
+const adminAnnouncementSchema = z.object({
+  title: z.string().trim().min(2, 'Title is required.').max(120),
+  body: z.string().trim().min(2, 'Announcement body is required.').max(500),
+  level: z.enum(['info', 'warning', 'critical']).default('info'),
+  targetPlatform: z.enum(['all', 'web', 'android']).default('all'),
+});
+
+const adminAnnouncementToggleSchema = z.object({
+  active: z.boolean(),
 });
 
 function createOtpRateLimiter(maxPerWindow = 8, windowMs = 10 * 60 * 1000) {
@@ -575,21 +615,45 @@ export function createPulseServer() {
   // ---- Email OTP Authentication & Session Lifecycle (No Google Login) ----
   app.get('/api/auth/public-config', async (_req, res) => {
     try {
-      const { settings, smtp } = await getResolvedSmtpConfig();
+      const [{ smtp }, appConfig] = await Promise.all([
+        getResolvedSmtpConfig(),
+        getPublicAppConfig(),
+      ]);
       res.json({
-        appName: settings.appName,
-        appDomain: settings.appDomain,
-        registrationOpen: settings.registrationOpen,
-        maintenanceNotice: settings.maintenanceNotice,
+        appName: appConfig.appName,
+        appDomain: appConfig.appDomain,
+        registrationOpen: appConfig.registrationOpen,
+        maintenanceMode: appConfig.maintenanceMode,
+        maintenanceNotice: appConfig.maintenanceNotice,
         smtpConfigured: smtp.configured,
+        appConfig,
       });
     } catch {
+      const fallbackConfig = {
+        appName: 'Pulse',
+        appDomain: 'pulse.xperiserv.in',
+        registrationOpen: true,
+        maintenanceMode: false,
+        maintenanceNotice: '',
+        callsEnabled: true,
+        groupsEnabled: true,
+        storiesEnabled: true,
+        channelsEnabled: true,
+        mediaUploadsEnabled: true,
+        maxUploadMb: 25,
+        androidMinVersion: '1.0.0',
+        androidDownloadUrl: '',
+        webPushEnabled: true,
+        announcements: [],
+      };
       res.json({
         appName: 'Pulse',
         appDomain: 'pulse.xperiserv.in',
         registrationOpen: true,
+        maintenanceMode: false,
         maintenanceNotice: '',
         smtpConfigured: false,
+        appConfig: fallbackConfig,
       });
     }
   });
@@ -704,11 +768,12 @@ export function createPulseServer() {
         res.status(401).json({ error: 'Session expired.' });
         return;
       }
-      const settings = await getSystemSettingsRow();
+      const appConfig = await getPublicAppConfig();
       res.json({
         token,
         user: mapUserRow(userRow, getOnlineUserIds(), true),
-        maintenanceNotice: settings.maintenanceNotice,
+        maintenanceNotice: appConfig.maintenanceNotice,
+        appConfig,
       });
     } catch {
       res.status(401).json({ error: 'Session unavailable.' });
@@ -1176,6 +1241,20 @@ export function createPulseServer() {
         return;
       }
       const userRow = await resolveCurrentUser(req);
+      const settings = await getSystemSettingsRow();
+      if (settings.maintenanceMode && userRow.role !== 'admin') {
+        res.status(503).json({ error: settings.maintenanceNotice || 'Pulse is currently in maintenance mode.' });
+        return;
+      }
+      if (!settings.mediaUploadsEnabled && userRow.role !== 'admin') {
+        res.status(403).json({ error: 'Media uploads are temporarily disabled by the administrator.' });
+        return;
+      }
+      const maxBytes = settings.maxUploadMb * 1024 * 1024;
+      if (parsed.data.byteSize > maxBytes) {
+        res.status(400).json({ error: `File exceeds the ${settings.maxUploadMb} MB upload limit.` });
+        return;
+      }
       const result = await initResumableUpload({
         uploaderId: userRow.id,
         fileName: parsed.data.fileName,
@@ -1288,6 +1367,15 @@ export function createPulseServer() {
         return;
       }
       const userRow = await resolveCurrentUser(req);
+      const settings = await getSystemSettingsRow();
+      if (settings.maintenanceMode && userRow.role !== 'admin') {
+        res.status(503).json({ error: settings.maintenanceNotice || 'Pulse is currently in maintenance mode.' });
+        return;
+      }
+      if (!settings.groupsEnabled && userRow.role !== 'admin') {
+        res.status(403).json({ error: 'Creating new groups is currently disabled by the administrator.' });
+        return;
+      }
       const { conversationId, memberIds } = await createGroupConversation({
         creatorId: userRow.id,
         title: parsed.data.title,
@@ -1544,6 +1632,15 @@ export function createPulseServer() {
         return;
       }
       const userRow = await resolveCurrentUser(req);
+      const settings = await getSystemSettingsRow();
+      if (settings.maintenanceMode && userRow.role !== 'admin') {
+        res.status(503).json({ error: settings.maintenanceNotice || 'Pulse is currently in maintenance mode.' });
+        return;
+      }
+      if (!settings.groupsEnabled && userRow.role !== 'admin') {
+        res.status(403).json({ error: 'Creating communities is currently disabled by the administrator.' });
+        return;
+      }
       const result = await createCommunity({
         creatorId: userRow.id,
         name: parsed.data.name,
@@ -1640,6 +1737,15 @@ export function createPulseServer() {
         return;
       }
       const userRow = await resolveCurrentUser(req);
+      const settings = await getSystemSettingsRow();
+      if (settings.maintenanceMode && userRow.role !== 'admin') {
+        res.status(503).json({ error: settings.maintenanceNotice || 'Pulse is currently in maintenance mode.' });
+        return;
+      }
+      if (!settings.callsEnabled && userRow.role !== 'admin') {
+        res.status(403).json({ error: 'Voice and video calling is temporarily disabled by the administrator.' });
+        return;
+      }
       const result = await startCall({
         conversationId: parsed.data.conversationId,
         initiatorId: userRow.id,
@@ -1783,6 +1889,15 @@ export function createPulseServer() {
         return;
       }
       const userRow = await resolveCurrentUser(req);
+      const settings = await getSystemSettingsRow();
+      if (settings.maintenanceMode && userRow.role !== 'admin') {
+        res.status(503).json({ error: settings.maintenanceNotice || 'Pulse is currently in maintenance mode.' });
+        return;
+      }
+      if (!settings.storiesEnabled && userRow.role !== 'admin') {
+        res.status(403).json({ error: 'Status stories are temporarily disabled by the administrator.' });
+        return;
+      }
       const story = await createStatusStory({
         userId: userRow.id,
         kind: parsed.data.kind,
@@ -1883,6 +1998,15 @@ export function createPulseServer() {
         return;
       }
       const userRow = await resolveCurrentUser(req);
+      const settings = await getSystemSettingsRow();
+      if (settings.maintenanceMode && userRow.role !== 'admin') {
+        res.status(503).json({ error: settings.maintenanceNotice || 'Pulse is currently in maintenance mode.' });
+        return;
+      }
+      if (!settings.channelsEnabled && userRow.role !== 'admin') {
+        res.status(403).json({ error: 'Creating channels is temporarily disabled by the administrator.' });
+        return;
+      }
       const channel = await createChannel({
         creatorId: userRow.id,
         name: parsed.data.name,
@@ -2308,6 +2432,11 @@ export function createPulseServer() {
         io.to(`user:${userRow.id}`).emit('conversations:refresh');
         io.to(`user:${parsed.data.targetUserId}`).emit('conversations:refresh');
       }
+      // Notify all connected admins in real time
+      const hydratedReport = await getAdminSafetyReportById(result.id);
+      if (hydratedReport) {
+        io.to('admins').emit('admin:report_new', hydratedReport);
+      }
       res.status(201).json({ ok: true, reportId: result.id, blocked: result.blocked });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to submit safety report.';
@@ -2368,9 +2497,9 @@ export function createPulseServer() {
     try {
       const q = typeof req.query.q === 'string' ? req.query.q : '';
       const rawFilter = typeof req.query.filter === 'string' ? req.query.filter : 'all';
-      const filter = (['all', 'admins', 'suspended', 'online'].includes(rawFilter)
+      const filter = (['all', 'admins', 'suspended', 'online', 'warned'].includes(rawFilter)
         ? rawFilter
-        : 'all') as 'all' | 'admins' | 'suspended' | 'online';
+        : 'all') as 'all' | 'admins' | 'suspended' | 'online' | 'warned';
       const usersList = await listAdminUsers(q, filter, getOnlineUserIds());
       res.json({ users: usersList });
     } catch (error: unknown) {
@@ -2400,6 +2529,33 @@ export function createPulseServer() {
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to update user.';
       const status = msg.includes('cannot') ? 400 : msg.includes('not found') ? 404 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/users/:id/warn', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const targetUserId = Number(req.params.id);
+      if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+      const parsed = adminWarnSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Warning message required.' });
+        return;
+      }
+      const adminRow = await resolveCurrentUser(req);
+      const { user, warningMessage } = await adminWarnUser(adminRow.id, targetUserId, parsed.data.message);
+      io.to(`user:${targetUserId}`).emit('admin:warning', {
+        message: warningMessage,
+        warningCount: user.warningCount,
+        issuedAt: new Date().toISOString(),
+      });
+      res.json({ ok: true, warningCount: user.warningCount });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to warn user.';
+      const status = msg.includes('cannot') || msg.includes('required') ? 400 : msg.includes('not found') ? 404 : 500;
       res.status(status).json({ error: msg });
     }
   });
@@ -2467,10 +2623,13 @@ export function createPulseServer() {
       }
       const adminRow = await resolveCurrentUser(req);
       const updated = await updateSystemSettings(adminRow.id, parsed.data);
-      res.json({ settings: updated });
+      const publicConfig = await getPublicAppConfig();
+      io.emit('system:config_updated', publicConfig);
+      res.json({ settings: updated, appConfig: publicConfig });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to update system settings.';
-      res.status(500).json({ error: msg });
+      const status = msg.includes('URL') ? 400 : 500;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -2509,7 +2668,11 @@ export function createPulseServer() {
       const status = (['all', 'open', 'resolved', 'dismissed'].includes(rawStatus)
         ? rawStatus
         : 'all') as 'all' | 'open' | 'resolved' | 'dismissed';
-      const reports = await listAdminSafetyReports(status);
+      const rawSeverity = typeof req.query.severity === 'string' ? req.query.severity : 'all';
+      const severity = (['all', 'low', 'medium', 'high', 'critical'].includes(rawSeverity)
+        ? rawSeverity
+        : 'all') as 'all' | 'low' | 'medium' | 'high' | 'critical';
+      const reports = await listAdminSafetyReports(status, severity);
       res.json({ reports });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to load safety reports.';
@@ -2526,24 +2689,138 @@ export function createPulseServer() {
       }
       const parsed = adminReportPatchSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid status.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid report update.' });
         return;
       }
       const adminRow = await resolveCurrentUser(req);
-      const result = await adminUpdateSafetyReport(
-        adminRow.id,
-        reportId,
-        parsed.data.status,
-        parsed.data.suspendTarget,
-      );
-      if (result.targetUserId) {
-        io.in(`user:${result.targetUserId}`).disconnectSockets(true);
+      const result = await adminUpdateSafetyReport(adminRow.id, reportId, parsed.data);
+
+      if (result.warnedTarget) {
+        io.to(`user:${result.warnedTarget.userId}`).emit('admin:warning', {
+          message: result.warnedTarget.message,
+          warningCount: result.warnedTarget.warningCount,
+          issuedAt: new Date().toISOString(),
+        });
       }
-      res.json({ ok: true });
+      if (result.deletedMessage) {
+        io.to(`conv:${result.deletedMessage.conversationId}`).emit('message:deleted', {
+          conversationId: result.deletedMessage.conversationId,
+          messageId: result.deletedMessage.messageId,
+          deletedForEveryoneAt: new Date().toISOString(),
+        });
+        io.to(`conv:${result.deletedMessage.conversationId}`).emit('conversations:refresh');
+      }
+      if (result.suspendedTargetId) {
+        io.in(`user:${result.suspendedTargetId}`).disconnectSockets(true);
+      }
+      io.to('admins').emit('admin:reports_refresh', { reportId });
+      res.json({ ok: true, report: result.report });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to update report.';
       const status = msg.includes('not found') ? 404 : 500;
       res.status(status).json({ error: msg });
+    }
+  });
+
+  app.get('/api/admin/announcements', requireAdmin, async (_req: AuthRequest, res) => {
+    try {
+      const announcements = await listSystemAnnouncements(false);
+      res.json({ announcements });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to load announcements.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/announcements', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const parsed = adminAnnouncementSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid announcement.' });
+        return;
+      }
+      const adminRow = await resolveCurrentUser(req);
+      const announcement = await createSystemAnnouncement(adminRow.id, parsed.data);
+      const publicConfig = await getPublicAppConfig();
+      io.emit('system:config_updated', publicConfig);
+      res.status(201).json({ announcement });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to publish announcement.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/admin/announcements/:id', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const announcementId = Number(req.params.id);
+      if (!Number.isInteger(announcementId) || announcementId <= 0) {
+        res.status(400).json({ error: 'Invalid announcement ID.' });
+        return;
+      }
+      const parsed = adminAnnouncementToggleSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid status.' });
+        return;
+      }
+      const adminRow = await resolveCurrentUser(req);
+      await toggleSystemAnnouncement(adminRow.id, announcementId, parsed.data.active);
+      const publicConfig = await getPublicAppConfig();
+      io.emit('system:config_updated', publicConfig);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to update announcement.';
+      res.status(msg.includes('not found') ? 404 : 500).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/admin/announcements/:id', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const announcementId = Number(req.params.id);
+      if (!Number.isInteger(announcementId) || announcementId <= 0) {
+        res.status(400).json({ error: 'Invalid announcement ID.' });
+        return;
+      }
+      const adminRow = await resolveCurrentUser(req);
+      await deleteSystemAnnouncement(adminRow.id, announcementId);
+      const publicConfig = await getPublicAppConfig();
+      io.emit('system:config_updated', publicConfig);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to delete announcement.';
+      res.status(msg.includes('not found') ? 404 : 500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/admin/calls/active', requireAdmin, async (_req: AuthRequest, res) => {
+    try {
+      const callsList = await listAdminActiveCalls();
+      res.json({ calls: callsList });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to load active calls.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/calls/:id/end', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const callId = Number(req.params.id);
+      if (!Number.isInteger(callId) || callId <= 0) {
+        res.status(400).json({ error: 'Invalid call ID.' });
+        return;
+      }
+      const adminRow = await resolveCurrentUser(req);
+      const { conversationId } = await adminForceEndCall(adminRow.id, callId);
+      const memberIds = await getConversationMemberIds(conversationId);
+      for (const memberId of memberIds) {
+        const personalized = await getCallByIdForUser(callId, memberId);
+        if (personalized) {
+          io.to(`user:${memberId}`).emit('call:ended', personalized);
+        }
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to terminate call.';
+      res.status(msg.includes('not found') ? 404 : 500).json({ error: msg });
     }
   });
 
@@ -2598,7 +2875,7 @@ export function createPulseServer() {
 
   app.get('/api/admin/audit', requireAdmin, async (_req: AuthRequest, res) => {
     try {
-      const logs = await listAdminAuditLogs(80);
+      const logs = await listAdminAuditLogs(120);
       res.json({ logs });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to load audit logs.';
@@ -2631,7 +2908,7 @@ export function createPulseServer() {
   });
 
   io.on('connection', async (socket) => {
-    const userRow = socket.data.user as { id: number; showLastSeen: boolean };
+    const userRow = socket.data.user as { id: number; role: string; showLastSeen: boolean };
     const userId = userRow.id;
 
     // Register socket in presence map
@@ -2640,8 +2917,11 @@ export function createPulseServer() {
     existingSet.add(socket.id);
     onlineSockets.set(userId, existingSet);
 
-    // Join personal room and all member conversation rooms
+    // Join personal room, admin room (strictly role-checked), and all member conversation rooms
     await socket.join(`user:${userId}`);
+    if (userRow.role === 'admin') {
+      await socket.join('admins');
+    }
     const convIds = await getUserConversationIds(userId);
     for (const convId of convIds) {
       await socket.join(`conv:${convId}`);
@@ -2865,8 +3145,13 @@ export function createPulseServer() {
       async (payload: {
         callId?: number;
         targetUserId?: number;
-        description?: unknown;
-        candidate?: unknown;
+        description?: { type?: unknown; sdp?: unknown } | null;
+        candidate?: {
+          candidate?: unknown;
+          sdpMid?: unknown;
+          sdpMLineIndex?: unknown;
+          usernameFragment?: unknown;
+        } | null;
         iceRestart?: boolean;
       }) => {
         const callId = Number(payload?.callId);
@@ -2880,6 +3165,51 @@ export function createPulseServer() {
         ) {
           return;
         }
+
+        // Validate SDP description / ICE candidate payload shapes and bounds
+        let safeDescription: { type: string; sdp?: string } | null = null;
+        if (payload.description && typeof payload.description === 'object') {
+          const descType = payload.description.type;
+          const descSdp = payload.description.sdp;
+          if (
+            typeof descType !== 'string' ||
+            !['offer', 'answer', 'pranswer', 'rollback'].includes(descType)
+          ) {
+            return;
+          }
+          if (descSdp !== undefined && (typeof descSdp !== 'string' || descSdp.length > 131_072)) {
+            return;
+          }
+          safeDescription = {
+            type: descType,
+            ...(typeof descSdp === 'string' ? { sdp: descSdp } : {}),
+          };
+        }
+
+        let safeCandidate: Record<string, unknown> | null = null;
+        if (payload.candidate && typeof payload.candidate === 'object') {
+          const candStr = payload.candidate.candidate;
+          if (typeof candStr !== 'string' || candStr.length > 4096) {
+            return;
+          }
+          safeCandidate = {
+            candidate: candStr,
+            ...(typeof payload.candidate.sdpMid === 'string' || payload.candidate.sdpMid === null
+              ? { sdpMid: payload.candidate.sdpMid }
+              : {}),
+            ...(typeof payload.candidate.sdpMLineIndex === 'number' ||
+            payload.candidate.sdpMLineIndex === null
+              ? { sdpMLineIndex: payload.candidate.sdpMLineIndex }
+              : {}),
+            ...(typeof payload.candidate.usernameFragment === 'string' ||
+            payload.candidate.usernameFragment === null
+              ? { usernameFragment: payload.candidate.usernameFragment }
+              : {}),
+          };
+        }
+
+        if (!safeDescription && !safeCandidate) return;
+
         // Verify BOTH sender and target belong to the call's conversation
         const [senderAuth, targetAuth] = await Promise.all([
           isCallParticipantAuthorized(callId, userId),
@@ -2898,9 +3228,44 @@ export function createPulseServer() {
           fromUserId: userId,
           fromDisplayName: fullUser.displayName ?? 'Pulse User',
           fromAvatarUrl: fullUser.avatarUrl ?? null,
-          description: payload.description ?? null,
-          candidate: payload.candidate ?? null,
+          description: safeDescription,
+          candidate: safeCandidate,
           iceRestart: Boolean(payload.iceRestart),
+        });
+      },
+    );
+
+    socket.on(
+      'call:network_hint',
+      async (payload: {
+        callId?: number;
+        targetUserId?: number;
+        suggestedTier?: unknown;
+      }) => {
+        const callId = Number(payload?.callId);
+        const targetUserId = Number(payload?.targetUserId);
+        const tier = payload?.suggestedTier;
+        if (
+          !Number.isInteger(callId) ||
+          callId <= 0 ||
+          !Number.isInteger(targetUserId) ||
+          targetUserId <= 0 ||
+          targetUserId === userId ||
+          typeof tier !== 'string' ||
+          !['hd', 'balanced', 'low', 'ultra-low'].includes(tier)
+        ) {
+          return;
+        }
+        const [senderAuth, targetAuth] = await Promise.all([
+          isCallParticipantAuthorized(callId, userId),
+          isCallParticipantAuthorized(callId, targetUserId),
+        ]);
+        if (!senderAuth.authorized || !targetAuth.authorized) return;
+
+        io.to(`user:${targetUserId}`).emit('call:network_hint', {
+          callId,
+          fromUserId: userId,
+          suggestedTier: tier,
         });
       },
     );
