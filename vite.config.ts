@@ -55,7 +55,15 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/socket\.io\//, /^\/uploads\//, /^\/\.well-known\//],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/socket\.io\//,
+            /^\/uploads\//,
+            /^\/\.well-known\//,
+            /^\/privacy-policy$/,
+            /^\/terms$/,
+            /^\/account-deletion$/,
+          ],
         },
         devOptions: {
           enabled: true,

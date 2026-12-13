@@ -27,6 +27,7 @@ import {
   createAuthSession,
   createEmailOtp,
   createSystemAnnouncement,
+  deleteSelfUserAccount,
   deleteSystemAnnouncement,
   findUserByUsername,
   getAdminOverviewStats,
@@ -52,6 +53,11 @@ import {
   verifyEmailOtp,
 } from './src/db/adminQueries.ts';
 import { sendOtpEmail, sendTestSmtpEmail } from './src/lib/mailer.ts';
+import {
+  renderAccountDeletionHtml,
+  renderPrivacyPolicyHtml,
+  renderTermsHtml,
+} from './src/lib/legalPages.ts';
 import {
   createLinkedDevice,
   createMessage,
@@ -641,6 +647,45 @@ export function createPulseServer() {
     );
   });
 
+  // ---- Google Play Store Required Public Legal & Account Deletion Pages ----
+  async function loadLegalContext() {
+    try {
+      const [{ smtp }, appConfig] = await Promise.all([
+        getResolvedSmtpConfig(),
+        getPublicAppConfig(),
+      ]);
+      return {
+        appName: appConfig.appName || 'Pulse Messenger',
+        appDomain: appConfig.appDomain || 'pulse.xperiserv.in',
+        supportEmail: smtp.fromEmail || process.env['ADMIN_EMAIL'] || 'info@mailsystem.xperiserv.in',
+      };
+    } catch {
+      return {
+        appName: 'Pulse Messenger',
+        appDomain: 'pulse.xperiserv.in',
+        supportEmail: process.env['ADMIN_EMAIL'] || 'info@mailsystem.xperiserv.in',
+      };
+    }
+  }
+
+  app.get('/privacy-policy', async (_req, res) => {
+    const ctx = await loadLegalContext();
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderPrivacyPolicyHtml(ctx));
+  });
+
+  app.get('/terms', async (_req, res) => {
+    const ctx = await loadLegalContext();
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderTermsHtml(ctx));
+  });
+
+  app.get('/account-deletion', async (_req, res) => {
+    const ctx = await loadLegalContext();
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderAccountDeletionHtml(ctx));
+  });
+
   // ---- Email OTP Authentication & Session Lifecycle (No Google Login) ----
   app.get('/api/auth/public-config', async (_req, res) => {
     try {
@@ -848,6 +893,26 @@ export function createPulseServer() {
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to update profile';
       const status = msg.includes('already registered') ? 409 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // Google Play Account Deletion Policy: self-service in-app account deletion
+  app.delete('/api/users/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const confirm = typeof req.body?.confirm === 'string' ? req.body.confirm.trim() : '';
+      if (confirm !== 'DELETE') {
+        res.status(400).json({ error: 'Type DELETE to confirm permanent account deletion.' });
+        return;
+      }
+      const userRow = await resolveCurrentUser(req);
+      await deleteSelfUserAccount(userRow.id);
+      io.in(`user:${userRow.id}`).disconnectSockets(true);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to delete account.';
+      const status = msg.includes('sole system administrator') ? 400 : 500;
       res.status(status).json({ error: msg });
     }
   });

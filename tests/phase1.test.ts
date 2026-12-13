@@ -157,6 +157,19 @@ test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth
   const assetLinksJson = await assetLinksRes.json();
   assert.ok(Array.isArray(assetLinksJson));
 
+  // Google Play Store required legal & account deletion pages
+  for (const legalPath of ['/privacy-policy', '/terms', '/account-deletion']) {
+    const legalRes = await fetch(`${baseUrl}${legalPath}`);
+    assert.equal(legalRes.status, 200, `${legalPath} must return 200`);
+    assert.ok(legalRes.headers.get('content-type')?.includes('text/html'));
+    const html = await legalRes.text();
+    assert.ok(html.includes('in.xperiserv.pulse'));
+  }
+
+  // Self-service account deletion endpoint rejects unauthenticated callers
+  const deleteMeRes = await fetch(`${baseUrl}/api/users/me`, { method: 'DELETE' });
+  assert.equal(deleteMeRes.status, 401);
+
   // Unknown API route returns clean JSON 404 instead of SPA HTML
   const notFoundRes = await fetch(`${baseUrl}/api/non-existent-route`);
   assert.equal(notFoundRes.status, 404);

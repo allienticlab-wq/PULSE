@@ -972,6 +972,26 @@ export async function adminDeleteUser(adminId: number, targetUserId: number): Pr
   });
 }
 
+export async function deleteSelfUserAccount(userId: number): Promise<{ email: string }> {
+  const existing = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (existing.length === 0) throw new Error('Account not found.');
+
+  if (existing[0].role === 'admin') {
+    const otherAdmins = await db
+      .select({ cnt: count() })
+      .from(users)
+      .where(and(eq(users.role, 'admin'), ne(users.id, userId)));
+    if (Number(otherAdmins[0]?.cnt ?? 0) === 0) {
+      throw new Error(
+        'Cannot delete the sole system administrator account. Promote another admin first.',
+      );
+    }
+  }
+
+  await db.delete(users).where(eq(users.id, userId));
+  return { email: existing[0].email };
+}
+
 async function hydrateSafetyReports(
   reportRows: (typeof safetyReports.$inferSelect)[],
 ): Promise<AdminSafetyReportDTO[]> {
