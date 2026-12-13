@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pulse
+      POSTGRES_USER: pulse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+    volumes:
+      - pulse_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulse -d pulse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  pulse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      APP_URL: ${APP_URL:-https://pulse.xperiserv.in}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-swayamsiddhantn@gmail.com}
+      SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-change-me-32-char-random-encryption-key}
+      DATABASE_URL: postgres://pulse:${POSTGRES_PASSWORD:-change-me-strong-password}@postgres:5432/pulse
+      AUTO_MIGRATE: "true"
+      UPLOAD_DIR: /data/uploads
+      SMTP_HOST: ${SMTP_HOST:-smtp.zoho.in}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_SECURE: ${SMTP_SECURE:-true}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Pulse Messenger}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+      TURN_URL: ${TURN_URL:-}
+      TURN_USERNAME: ${TURN_USERNAME:-}
+      TURN_CREDENTIAL: ${TURN_CREDENTIAL:-}
+    volumes:
+      - pulse_uploads:/data/uploads
+
+volumes:
+  pulse_pgdata:
+  pulse_uploads:

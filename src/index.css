@@ -1,0 +1,186 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .dark {
+    letter-spacing: 0.008em;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Crisp minimal scrollbars for chat threads and sidebar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.4);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.6);
+}
+
+/* ==========================================================================
+   Pulse Chat Thread Wallpapers (Light & Dark Nordic Ink Parity)
+   ========================================================================== */
+
+.pulse-wp-default {
+  background-color: #f8fafc;
+}
+.dark .pulse-wp-default {
+  background-color: #090e1a;
+}
+
+/* 1. Architectural Grid (Micro-Dot Matrix) */
+.pulse-wp-pattern-dots {
+  background-color: #f4f7fb;
+  background-image: radial-gradient(rgba(79, 70, 229, 0.16) 1.25px, transparent 1.25px);
+  background-size: 20px 20px;
+}
+.dark .pulse-wp-pattern-dots {
+  background-color: #0a101f;
+  background-image: radial-gradient(rgba(129, 140, 248, 0.2) 1.25px, transparent 1.25px);
+  background-size: 20px 20px;
+}
+
+/* 2. Fjord Contours (Topographic Organic Waves) */
+.pulse-wp-pattern-topo {
+  background-color: #f2f6fa;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='60' viewBox='0 0 120 60'%3E%3Cg fill='none' stroke='%234F46E5' stroke-opacity='0.11' stroke-width='1.2'%3E%3Cpath d='M0 15 Q 30 0 60 15 T 120 15'/%3E%3Cpath d='M0 30 Q 30 15 60 30 T 120 30'/%3E%3Cpath d='M0 45 Q 30 30 60 45 T 120 45'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 120px 60px;
+}
+.dark .pulse-wp-pattern-topo {
+  background-color: #0a1120;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='60' viewBox='0 0 120 60'%3E%3Cg fill='none' stroke='%23818CF8' stroke-opacity='0.14' stroke-width='1.2'%3E%3Cpath d='M0 15 Q 30 0 60 15 T 120 15'/%3E%3Cpath d='M0 30 Q 30 15 60 30 T 120 30'/%3E%3Cpath d='M0 45 Q 30 30 60 45 T 120 45'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 120px 60px;
+}
+
+/* 3. Pulse Motifs (Minimalist Line-Art Messaging Icons) */
+.pulse-wp-pattern-doodle {
+  background-color: #f3f5f9;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='112' height='112' viewBox='0 0 112 112'%3E%3Cg fill='none' stroke='%23475569' stroke-opacity='0.11' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 20h18a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5H23l-6 5v-5h-1a5 5 0 0 1-5-5V25a5 5 0 0 1 5-5z'/%3E%3Ccircle cx='78' cy='28' r='7'/%3E%3Cpath d='M78 16v3M78 37v3M66 28h3M87 28h3'/%3E%3Cpath d='M22 76l7-4 7 4-2 8H24z'/%3E%3Cpath d='M68 74c3-5 11-5 14 0s-7 13-7 13-10-8-7-13z'/%3E%3Cpath d='M48 52l4 4 8-8'/%3E%3Ccircle cx='54' cy='94' r='2.5'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 112px 112px;
+}
+.dark .pulse-wp-pattern-doodle {
+  background-color: #090f1d;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='112' height='112' viewBox='0 0 112 112'%3E%3Cg fill='none' stroke='%2394A3B8' stroke-opacity='0.12' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 20h18a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5H23l-6 5v-5h-1a5 5 0 0 1-5-5V25a5 5 0 0 1 5-5z'/%3E%3Ccircle cx='78' cy='28' r='7'/%3E%3Cpath d='M78 16v3M78 37v3M66 28h3M87 28h3'/%3E%3Cpath d='M22 76l7-4 7 4-2 8H24z'/%3E%3Cpath d='M68 74c3-5 11-5 14 0s-7 13-7 13-10-8-7-13z'/%3E%3Cpath d='M48 52l4 4 8-8'/%3E%3Ccircle cx='54' cy='94' r='2.5'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 112px 112px;
+}
+
+/* 4. Drafting Blueprint (Architectural Fine Grid) */
+.pulse-wp-pattern-mesh {
+  background-color: #f4f7fc;
+  background-image:
+    linear-gradient(to right, rgba(79, 70, 229, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(79, 70, 229, 0.08) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+.dark .pulse-wp-pattern-mesh {
+  background-color: #09101f;
+  background-image:
+    linear-gradient(to right, rgba(129, 140, 248, 0.1) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(129, 140, 248, 0.1) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* 5. Woven Herringbone (Scandinavian Geometric Chevron) */
+.pulse-wp-pattern-chevron {
+  background-color: #f6f7f9;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='24' viewBox='0 0 40 24'%3E%3Cpath d='M0 12 L10 2 L20 12 L30 2 L40 12 M0 24 L10 14 L20 24 L30 14 L40 24' fill='none' stroke='%2364748B' stroke-opacity='0.12' stroke-width='1.1'/%3E%3C/svg%3E");
+  background-size: 40px 24px;
+}
+.dark .pulse-wp-pattern-chevron {
+  background-color: #0c1220;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='24' viewBox='0 0 40 24'%3E%3Cpath d='M0 12 L10 2 L20 12 L30 2 L40 12 M0 24 L10 14 L20 24 L30 14 L40 24' fill='none' stroke='%2394A3B8' stroke-opacity='0.12' stroke-width='1.1'/%3E%3C/svg%3E");
+  background-size: 40px 24px;
+}
+
+/* 6. Isometric Cubes (Faceted Geometric Lattice) */
+.pulse-wp-pattern-prism {
+  background-color: #f3f6fb;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='56' viewBox='0 0 48 56'%3E%3Cg fill='none' stroke='%234F46E5' stroke-opacity='0.1' stroke-width='1'%3E%3Cpath d='M24 0 L48 14 L48 42 L24 56 L0 42 L0 14 Z'/%3E%3Cpath d='M24 28 L24 56 M24 28 L48 14 M24 28 L0 14'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 48px 56px;
+}
+.dark .pulse-wp-pattern-prism {
+  background-color: #0a1020;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='56' viewBox='0 0 48 56'%3E%3Cg fill='none' stroke='%23818CF8' stroke-opacity='0.13' stroke-width='1'%3E%3Cpath d='M24 0 L48 14 L48 42 L24 56 L0 42 L0 14 Z'/%3E%3Cpath d='M24 28 L24 56 M24 28 L48 14 M24 28 L0 14'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 48px 56px;
+}
+
+/* 7. Fjord Mist (Solid Gradient) */
+.pulse-wp-gradient-fjord {
+  background: linear-gradient(155deg, #eef4ff 0%, #e4ecfa 52%, #dce7f7 100%);
+}
+.dark .pulse-wp-gradient-fjord {
+  background: linear-gradient(155deg, #0b1326 0%, #101b36 55%, #0c172e 100%);
+}
+
+/* 8. Arctic Aurora (Solid Gradient) */
+.pulse-wp-gradient-aurora {
+  background: linear-gradient(155deg, #edf7f5 0%, #e4f2f4 52%, #e8effa 100%);
+}
+.dark .pulse-wp-gradient-aurora {
+  background: linear-gradient(155deg, #08181c 0%, #0b1c26 52%, #0e1629 100%);
+}
+
+/* 9. Nordic Dusk (Solid Gradient) */
+.pulse-wp-gradient-dusk {
+  background: linear-gradient(155deg, #f2effc 0%, #eaecfa 55%, #e6eef8 100%);
+}
+.dark .pulse-wp-gradient-dusk {
+  background: linear-gradient(155deg, #131229 0%, #121730 55%, #0a1122 100%);
+}
+
+/* 10. Solstice Sand (Solid Gradient) */
+.pulse-wp-gradient-amber {
+  background: linear-gradient(155deg, #fbf7f0 0%, #f5efe4 55%, #efe8dc 100%);
+}
+.dark .pulse-wp-gradient-amber {
+  background: linear-gradient(155deg, #181410 0%, #161517 55%, #0f121b 100%);
+}
+
+/* 11. Alpine Blush (Solid Gradient) */
+.pulse-wp-gradient-rose {
+  background: linear-gradient(155deg, #faf1f4 0%, #f5eef4 55%, #eef0f7 100%);
+}
+.dark .pulse-wp-gradient-rose {
+  background: linear-gradient(155deg, #1b111b 0%, #161322 55%, #0c101d 100%);
+}
+
+/* 12. Monolith Slate (Solid Gradient) */
+.pulse-wp-gradient-graphite {
+  background: linear-gradient(155deg, #f1f5f9 0%, #e7edf5 55%, #dfe6f0 100%);
+}
+.dark .pulse-wp-gradient-graphite {
+  background: linear-gradient(155deg, #111827 0%, #0d1422 55%, #070b14 100%);
+}

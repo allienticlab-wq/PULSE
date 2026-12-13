@@ -1,0 +1,6 @@
+{
+  "name": "Pulse",
+  "description": "Fast, secure, real-time messaging for web and mobile.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

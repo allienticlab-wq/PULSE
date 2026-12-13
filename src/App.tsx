@@ -1,0 +1,2001 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CircleDashed,
+  MessageSquare,
+  Moon,
+  Phone,
+  Settings,
+  Shield,
+  Sun,
+} from 'lucide-react';
+import { authFetch, logOut, restoreSession } from './lib/firebase.ts';
+import { connectPulseSocket, disconnectPulseSocket, getPulseSocket } from './lib/socket.ts';
+import {
+  enqueueOfflineMessage,
+  loadLocalDrafts,
+  loadOfflineQueue,
+  removeOfflineMessage,
+  saveLocalDraft,
+} from './lib/offlineQueue.ts';
+import { applyTheme, getInitialTheme, type ThemeMode } from './lib/theme.ts';
+import { t } from './lib/i18n.ts';
+import {
+  decryptDirectMessage,
+  encryptDirectMessage,
+  ensureLocalIdentityKeyPair,
+  formatDisappearingTtl,
+  type LocalIdentityKeyPair,
+} from './lib/e2ee.ts';
+import type {
+  CallKind,
+  CallSessionDTO,
+  ChannelSummaryDTO,
+  CommunitySummaryDTO,
+  ConversationSummaryDTO,
+  DeviceKeyBundleDTO,
+  MessageDTO,
+  PollDTO,
+  StatusAuthorGroupDTO,
+  StatusStoryDTO,
+  UserProfile,
+} from './shared/types.ts';
+import { AuthGate } from './components/AuthGate.tsx';
+import { Avatar } from './components/Avatar.tsx';
+import { InboxPane } from './components/InboxPane.tsx';
+import { ChatThread, type RichMessagePayload } from './components/ChatThread.tsx';
+import { ContactDrawer } from './components/ContactDrawer.tsx';
+import { NewChatModal } from './components/NewChatModal.tsx';
+import { ForwardModal } from './components/ForwardModal.tsx';
+import {
+  CommunitiesModal,
+  CreateGroupModal,
+  JoinInviteModal,
+} from './components/GroupModals.tsx';
+import { CallsView } from './components/CallsView.tsx';
+import { ActiveCallStudio, IncomingCallModal } from './components/CallOverlay.tsx';
+import { UpdatesView } from './components/UpdatesView.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
+import {
+  AppLockScreen,
+  ReportContactModal,
+  SafetyNumberModal,
+} from './components/SecurityOverlays.tsx';
+import { WallpaperPickerModal } from './components/WallpaperPicker.tsx';
+import { AdminDashboard } from './components/AdminDashboard.tsx';
+import { DEFAULT_WALLPAPER_ID, getWallpaperById } from './lib/wallpapers.ts';
+
+type NavTab = 'chats' | 'status' | 'calls' | 'settings' | 'admin';
+
+export default function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
+  const [authReady, setAuthReady] = useState(false);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [maintenanceNotice, setMaintenanceNotice] = useState<string>('');
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<NavTab>('chats');
+  const [wallpaperModalOpen, setWallpaperModalOpen] = useState(false);
+  const [conversations, setConversations] = useState<ConversationSummaryDTO[]>([]);
+  const [loadingConversations, setLoadingConversations] = useState(false);
+  const [activeConvId, setActiveConvId] = useState<number | null>(null);
+
+  const [messagesByConv, setMessagesByConv] = useState<Record<number, MessageDTO[]>>({});
+  const [hasMoreByConv, setHasMoreByConv] = useState<Record<number, boolean>>({});
+  const [loadingMessages, setLoadingMessages] = useState(false);
+
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [queuedCount, setQueuedCount] = useState(() => loadOfflineQueue().length);
+  const [typingByConv, setTypingByConv] = useState<Record<number, number[]>>({});
+  const [localDrafts, setLocalDrafts] = useState<Record<number, string>>(() => loadLocalDrafts());
+
+  const [infoDrawerOpen, setInfoDrawerOpen] = useState(false);
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [createGroupCommunityId, setCreateGroupCommunityId] = useState<number | null>(null);
+  const [joinInviteOpen, setJoinInviteOpen] = useState(false);
+  const [initialInviteCode, setInitialInviteCode] = useState<string | undefined>(undefined);
+  const [communitiesOpen, setCommunitiesOpen] = useState(false);
+  const [communities, setCommunities] = useState<CommunitySummaryDTO[]>([]);
+  const [forwardingMessage, setForwardingMessage] = useState<MessageDTO | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Phase 3 Voice & Video Calls state
+  const [callHistory, setCallHistory] = useState<CallSessionDTO[]>([]);
+  const [activeCalls, setActiveCalls] = useState<CallSessionDTO[]>([]);
+  const [loadingCalls, setLoadingCalls] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<CallSessionDTO | null>(null);
+  const [activeCallSession, setActiveCallSession] = useState<{
+    call: CallSessionDTO;
+    initialVideo: boolean;
+  } | null>(null);
+
+  // Phase 5 24-Hour Status Stories & Broadcast Channels state
+  const [myStories, setMyStories] = useState<StatusStoryDTO[]>([]);
+  const [contactStatusGroups, setContactStatusGroups] = useState<StatusAuthorGroupDTO[]>([]);
+  const [channels, setChannels] = useState<ChannelSummaryDTO[]>([]);
+  const [loadingUpdates, setLoadingUpdates] = useState(false);
+
+  // Phase 4 E2EE, App Lock, Safety Numbers & Safety Reports state
+  const [localKeyPair, setLocalKeyPair] = useState<LocalIdentityKeyPair | null>(null);
+  const [peerKeyBundles, setPeerKeyBundles] = useState<Record<number, DeviceKeyBundleDTO[]>>({});
+  const [isAppLocked, setIsAppLocked] = useState(false);
+  const [safetyModalOpen, setSafetyModalOpen] = useState(false);
+  const [reportModalOpen, setReportModalOpen] = useState(false);
+
+  const activeConvIdRef = useRef<number | null>(null);
+  activeConvIdRef.current = activeConvId;
+
+  const profileRef = useRef<UserProfile | null>(null);
+  profileRef.current = profile;
+
+  const conversationsRef = useRef<ConversationSummaryDTO[]>([]);
+  conversationsRef.current = conversations;
+
+  const localKeyPairRef = useRef<LocalIdentityKeyPair | null>(null);
+  localKeyPairRef.current = localKeyPair;
+
+  const peerKeyBundlesRef = useRef<Record<number, DeviceKeyBundleDTO[]>>({});
+  peerKeyBundlesRef.current = peerKeyBundles;
+
+  const activeCallSessionRef = useRef<{ call: CallSessionDTO; initialVideo: boolean } | null>(
+    null,
+  );
+  activeCallSessionRef.current = activeCallSession;
+
+  const typingTimersRef = useRef<Record<string, number>>({});
+  const draftSyncTimerRef = useRef<Record<number, number>>({});
+  const selfTypingTimerRef = useRef<number | null>(null);
+  const selfTypingActiveRef = useRef<boolean>(false);
+
+  const showToast = useCallback((text: string) => {
+    setToast(text);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === text ? null : prev));
+    }, 2800);
+  }, []);
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  const toggleTheme = () => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  };
+
+  const fetchConversations = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/conversations');
+      if (!res.ok) return;
+      const data = await res.json();
+      const items: ConversationSummaryDTO[] = data.conversations ?? [];
+      setConversations(items);
+      // Merge server drafts where no local unsaved override exists
+      setLocalDrafts((prev) => {
+        const next = { ...prev };
+        for (const c of items) {
+          if (c.draftText && next[c.id] === undefined) {
+            next[c.id] = c.draftText;
+          }
+        }
+        return next;
+      });
+    } catch {
+      // Transient fetch failure handled gracefully
+    }
+  }, []);
+
+  const fetchCommunities = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/communities');
+      if (!res.ok) return;
+      const data = await res.json();
+      setCommunities(data.communities ?? []);
+    } catch {
+      // Transient fetch failure handled gracefully
+    }
+  }, []);
+
+  const fetchCallsData = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setLoadingCalls(true);
+    try {
+      const [historyRes, activeRes] = await Promise.all([
+        authFetch('/api/calls/history?limit=60'),
+        authFetch('/api/calls/active'),
+      ]);
+      if (historyRes.ok) {
+        const data = await historyRes.json();
+        setCallHistory(data.calls ?? []);
+      }
+      if (activeRes.ok) {
+        const data = await activeRes.json();
+        setActiveCalls(data.calls ?? []);
+      }
+    } catch {
+      // Transient fetch failure handled gracefully
+    } finally {
+      if (showSpinner) setLoadingCalls(false);
+    }
+  }, []);
+
+  const fetchStatusFeed = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/status');
+      if (!res.ok) return;
+      const data = await res.json();
+      setMyStories(data.myStories ?? []);
+      setContactStatusGroups(data.contactGroups ?? []);
+    } catch {
+      // Transient fetch failure handled gracefully
+    }
+  }, []);
+
+  const fetchChannels = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/channels');
+      if (!res.ok) return;
+      const data = await res.json();
+      setChannels(data.channels ?? []);
+    } catch {
+      // Transient fetch failure handled gracefully
+    }
+  }, []);
+
+  const fetchUpdatesData = useCallback(
+    async (showSpinner = false) => {
+      if (showSpinner) setLoadingUpdates(true);
+      try {
+        await Promise.all([fetchStatusFeed(), fetchChannels()]);
+      } finally {
+        if (showSpinner) setLoadingUpdates(false);
+      }
+    },
+    [fetchStatusFeed, fetchChannels],
+  );
+
+  const decryptSingleMessage = useCallback(async (msg: MessageDTO): Promise<MessageDTO> => {
+    if (!msg.encrypted || !msg.ciphertext || msg.deletedForEveryoneAt) return msg;
+    const kp = localKeyPairRef.current;
+    if (!kp) return { ...msg, body: msg.body || 'Decrypting…' };
+    const plain = await decryptDirectMessage({
+      ciphertext: msg.ciphertext,
+      conversationId: msg.conversationId,
+      myPrivateJwk: kp.privateJwk,
+      myPublicJwk: kp.publicJwk,
+    });
+    return {
+      ...msg,
+      body: plain ?? 'Encrypted on another device',
+    };
+  }, []);
+
+  const fetchPeerKeyBundle = useCallback(async (targetUserId: number) => {
+    try {
+      const res = await authFetch(`/api/keys/user/${targetUserId}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setPeerKeyBundles((prev) => ({ ...prev, [targetUserId]: data.bundles ?? [] }));
+    } catch {
+      // Ignore transient lookup failure
+    }
+  }, []);
+
+  const fetchMessages = useCallback(
+    async (convId: number, beforeId?: number) => {
+      if (!beforeId) setLoadingMessages(true);
+      try {
+        const params = new URLSearchParams({ limit: '50' });
+        if (beforeId) params.set('beforeId', String(beforeId));
+        const res = await authFetch(`/api/conversations/${convId}/messages?${params.toString()}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const rawIncoming: MessageDTO[] = data.messages ?? [];
+        const incoming = await Promise.all(rawIncoming.map((m) => decryptSingleMessage(m)));
+        setHasMoreByConv((prev) => ({ ...prev, [convId]: incoming.length >= 50 }));
+        setMessagesByConv((prev) => {
+          const existing = prev[convId] ?? [];
+          if (beforeId) {
+            const existingIds = new Set(existing.map((m) => m.id));
+            const older = incoming.filter((m) => !existingIds.has(m.id));
+            return { ...prev, [convId]: [...older, ...existing] };
+          }
+          // Preserve any locally queued/optimistic messages not yet confirmed
+          const confirmedClientIds = new Set(incoming.map((m) => m.clientMsgId));
+          const pendingOptimistic = existing.filter(
+            (m) => m.id < 0 && !confirmedClientIds.has(m.clientMsgId),
+          );
+          return { ...prev, [convId]: [...incoming, ...pendingOptimistic] };
+        });
+      } finally {
+        if (!beforeId) setLoadingMessages(false);
+      }
+    },
+    [decryptSingleMessage],
+  );
+
+  // Flush any offline-queued messages whenever Socket.IO connects
+  const flushOfflineQueue = useCallback(() => {
+    const socket = getPulseSocket();
+    if (!socket?.connected) return;
+    const queued = loadOfflineQueue();
+    if (queued.length === 0) return;
+
+    for (const item of queued) {
+      socket.emit(
+        'message:send',
+        {
+          clientMsgId: item.clientMsgId,
+          conversationId: item.conversationId,
+          type: item.type ?? 'text',
+          body: item.body,
+          metadata: item.metadata ?? null,
+          mentions: item.mentions ?? [],
+          uploadId: item.uploadId ?? null,
+          replyToId: item.replyToId,
+          forwardedFromId: item.forwardedFromId,
+          isForwarded: item.isForwarded,
+        },
+        (ack?: { ok: boolean; message?: MessageDTO }) => {
+          if (ack?.ok && ack.message) {
+            const remaining = removeOfflineMessage(item.clientMsgId);
+            setQueuedCount(remaining.length);
+            const confirmed = ack.message;
+            setMessagesByConv((prev) => {
+              const list = prev[confirmed.conversationId] ?? [];
+              const idx = list.findIndex(
+                (m) => m.clientMsgId === confirmed.clientMsgId || m.id === confirmed.id,
+              );
+              if (idx >= 0) {
+                const copy = [...list];
+                copy[idx] = confirmed;
+                return { ...prev, [confirmed.conversationId]: copy };
+              }
+              return { ...prev, [confirmed.conversationId]: [...list, confirmed] };
+            });
+          }
+        },
+      );
+    }
+  }, []);
+
+  const loadSignedInWorkspace = useCallback(
+    async (user: UserProfile, notice?: string) => {
+      setSyncError(null);
+      setProfile(user);
+      if (typeof notice === 'string') {
+        setMaintenanceNotice(notice);
+      }
+      if (user.appLockEnabled && user.twoStepEnabled) {
+        setIsAppLocked(true);
+      }
+      setLoadingConversations(true);
+      try {
+        await Promise.all([
+          fetchConversations(),
+          fetchCommunities(),
+          fetchCallsData(true),
+          fetchUpdatesData(true),
+        ]);
+      } catch {
+        setSyncError('Connection issue while loading your workspace.');
+      } finally {
+        setLoadingConversations(false);
+      }
+    },
+    [fetchConversations, fetchCommunities, fetchCallsData, fetchUpdatesData],
+  );
+
+  // Restore server-backed Email OTP session on app boot
+  useEffect(() => {
+    let active = true;
+    restoreSession()
+      .then(async (session) => {
+        if (!active) return;
+        if (!session?.user) {
+          setProfile(null);
+          setAuthReady(true);
+          return;
+        }
+        setAuthReady(true);
+        await loadSignedInWorkspace(session.user, session.maintenanceNotice);
+      })
+      .catch(() => {
+        if (active) setAuthReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [loadSignedInWorkspace]);
+
+  // Phase 4: Initialize device ECDH P-256 identity keypair and publish public JWK
+  useEffect(() => {
+    if (!profile?.id) return;
+    let active = true;
+    ensureLocalIdentityKeyPair(profile.id)
+      .then(async (kp) => {
+        if (!active) return;
+        setLocalKeyPair(kp);
+        localKeyPairRef.current = kp;
+        await authFetch('/api/keys/bundle', {
+          method: 'PUT',
+          body: JSON.stringify({
+            deviceId: kp.deviceId,
+            deviceLabel: 'Pulse Web',
+            identityPublicKeyJwk: JSON.stringify(kp.publicJwk),
+            fingerprint: kp.fingerprint,
+          }),
+        }).catch(() => {});
+        // Decrypt any messages that arrived before keypair initialization completed
+        if (activeConvIdRef.current) {
+          fetchMessages(activeConvIdRef.current);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [profile?.id, fetchMessages]);
+
+  // Phase 4: Inactivity auto-lock timer when App Lock is enabled
+  useEffect(() => {
+    if (!profile?.appLockEnabled || !profile?.twoStepEnabled || isAppLocked) return;
+    const timeoutMs = Math.max(1, profile.appLockTimeoutMin ?? 5) * 60 * 1000;
+    let timer = window.setTimeout(() => setIsAppLocked(true), timeoutMs);
+
+    const resetTimer = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setIsAppLocked(true), timeoutMs);
+    };
+
+    window.addEventListener('pointerdown', resetTimer, { passive: true });
+    window.addEventListener('keydown', resetTimer, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pointerdown', resetTimer);
+      window.removeEventListener('keydown', resetTimer);
+    };
+  }, [profile?.appLockEnabled, profile?.twoStepEnabled, profile?.appLockTimeoutMin, isAppLocked]);
+
+  // Handle ?invite=CODE and ?u=USERNAME QR deep links once signed in and onboarded
+  useEffect(() => {
+    if (!profile?.onboarded || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('invite');
+    const targetUsername = params.get('u');
+
+    if (code) {
+      setInitialInviteCode(code);
+      setJoinInviteOpen(true);
+      params.delete('invite');
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+      return;
+    }
+
+    if (targetUsername) {
+      params.delete('u');
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+      const cleaned = targetUsername.replace(/^@+/, '').toLowerCase();
+      if (!cleaned || cleaned === profile.username?.toLowerCase()) return;
+
+      authFetch(`/api/users/by-username/${encodeURIComponent(cleaned)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then(async (data) => {
+          if (data?.user?.id) {
+            const dmRes = await authFetch('/api/conversations/dm', {
+              method: 'POST',
+              body: JSON.stringify({ targetUserId: data.user.id }),
+            });
+            if (dmRes.ok) {
+              const dmData = await dmRes.json();
+              await fetchConversations();
+              setActiveTab('chats');
+              setActiveConvId(dmData.conversationId);
+              showToast(`Opened chat with @${cleaned}`);
+            }
+          } else {
+            showToast(`No user found for @${cleaned}`);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [profile?.onboarded, profile?.username, fetchConversations, showToast]);
+
+  // Select first conversation automatically on wide desktop viewports
+  useEffect(() => {
+    if (
+      activeConvId === null &&
+      conversations.length > 0 &&
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 1024
+    ) {
+      setActiveConvId(conversations[0].id);
+    }
+  }, [conversations, activeConvId]);
+
+  // Socket.IO connection & real-time event bindings
+  useEffect(() => {
+    if (!profile?.onboarded) return;
+    let mounted = true;
+
+    connectPulseSocket()
+      .then((socket) => {
+        if (!mounted) return;
+
+        const onConnect = () => {
+          setSocketConnected(true);
+          flushOfflineQueue();
+          if (activeConvIdRef.current) {
+            socket.emit('conversation:join', { conversationId: activeConvIdRef.current });
+            socket.emit('message:read', { conversationId: activeConvIdRef.current });
+          }
+        };
+
+        const onDisconnect = () => {
+          setSocketConnected(false);
+        };
+
+        const onMessageNew = async (rawIncoming: MessageDTO) => {
+          const incoming = await decryptSingleMessage(rawIncoming);
+          setMessagesByConv((prev) => {
+            const list = prev[incoming.conversationId] ?? [];
+            const existingIdx = list.findIndex(
+              (m) => m.id === incoming.id || m.clientMsgId === incoming.clientMsgId,
+            );
+            if (existingIdx >= 0) {
+              const next = [...list];
+              next[existingIdx] = incoming;
+              return { ...prev, [incoming.conversationId]: next };
+            }
+            return { ...prev, [incoming.conversationId]: [...list, incoming] };
+          });
+
+          if (
+            activeConvIdRef.current === incoming.conversationId &&
+            incoming.senderId !== profileRef.current?.id
+          ) {
+            socket.emit('message:read', { conversationId: incoming.conversationId });
+          }
+          fetchConversations();
+        };
+
+        const onMessageUpdated = async (rawUpdated: MessageDTO) => {
+          const updated = await decryptSingleMessage(rawUpdated);
+          setMessagesByConv((prev) => {
+            const list = prev[updated.conversationId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [updated.conversationId]: list.map((m) => (m.id === updated.id ? updated : m)),
+            };
+          });
+          fetchConversations();
+        };
+
+        const onMessageDelivered = (payload: {
+          conversationId: number;
+          messageIds: number[];
+        }) => {
+          const idSet = new Set(payload.messageIds);
+          setMessagesByConv((prev) => {
+            const list = prev[payload.conversationId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [payload.conversationId]: list.map((m) =>
+                idSet.has(m.id) && m.status === 'sent' ? { ...m, status: 'delivered' } : m,
+              ),
+            };
+          });
+          fetchConversations();
+        };
+
+        const onMessageRead = (payload: { conversationId: number; messageIds: number[] }) => {
+          const idSet = new Set(payload.messageIds);
+          setMessagesByConv((prev) => {
+            const list = prev[payload.conversationId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [payload.conversationId]: list.map((m) =>
+                idSet.has(m.id) ? { ...m, status: 'read' } : m,
+              ),
+            };
+          });
+          fetchConversations();
+        };
+
+        const onReactions = (payload: {
+          conversationId: number;
+          messageId: number;
+          reactions: MessageDTO['reactions'];
+        }) => {
+          setMessagesByConv((prev) => {
+            const list = prev[payload.conversationId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [payload.conversationId]: list.map((m) =>
+                m.id === payload.messageId ? { ...m, reactions: payload.reactions } : m,
+              ),
+            };
+          });
+        };
+
+        const onPins = (payload: { conversationId: number; pinnedMessages: MessageDTO[] }) => {
+          const pinnedIds = new Set(payload.pinnedMessages.map((p) => p.id));
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === payload.conversationId
+                ? { ...c, pinnedMessages: payload.pinnedMessages }
+                : c,
+            ),
+          );
+          setMessagesByConv((prev) => {
+            const list = prev[payload.conversationId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [payload.conversationId]: list.map((m) => ({
+                ...m,
+                isPinned: pinnedIds.has(m.id),
+              })),
+            };
+          });
+        };
+
+        const onTypingUpdate = (payload: {
+          conversationId: number;
+          userId: number;
+          isTyping: boolean;
+        }) => {
+          const key = `${payload.conversationId}:${payload.userId}`;
+          if (typingTimersRef.current[key]) {
+            window.clearTimeout(typingTimersRef.current[key]);
+          }
+
+          setTypingByConv((prev) => {
+            const current = new Set(prev[payload.conversationId] ?? []);
+            if (payload.isTyping) {
+              current.add(payload.userId);
+            } else {
+              current.delete(payload.userId);
+            }
+            return { ...prev, [payload.conversationId]: Array.from(current) };
+          });
+
+          if (payload.isTyping) {
+            typingTimersRef.current[key] = window.setTimeout(() => {
+              setTypingByConv((prev) => {
+                const current = new Set(prev[payload.conversationId] ?? []);
+                current.delete(payload.userId);
+                return { ...prev, [payload.conversationId]: Array.from(current) };
+              });
+            }, 3500);
+          }
+        };
+
+        const onPresence = (payload: { userId: number; online: boolean; lastSeenAt: string }) => {
+          setConversations((prev) =>
+            prev.map((conv) => {
+              const updatedOther =
+                conv.otherUser && conv.otherUser.id === payload.userId
+                  ? {
+                      ...conv.otherUser,
+                      online: payload.online,
+                      lastSeenAt: payload.lastSeenAt,
+                    }
+                  : conv.otherUser;
+              const updatedMembers = conv.members.some((m) => m.userId === payload.userId)
+                ? conv.members.map((m) =>
+                    m.userId === payload.userId ? { ...m, online: payload.online } : m,
+                  )
+                : conv.members;
+              return {
+                ...conv,
+                otherUser: updatedOther,
+                members: updatedMembers,
+              };
+            }),
+          );
+        };
+
+        const onPollUpdated = (payload: {
+          conversationId: number;
+          messageId: number;
+          poll: PollDTO;
+        }) => {
+          setMessagesByConv((prev) => {
+            const list = prev[payload.conversationId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [payload.conversationId]: list.map((m) =>
+                m.id === payload.messageId ? { ...m, poll: payload.poll } : m,
+              ),
+            };
+          });
+        };
+
+        const onCallIncoming = (call: CallSessionDTO) => {
+          setActiveCalls((prev) => {
+            const exists = prev.some((c) => c.id === call.id);
+            return exists ? prev.map((c) => (c.id === call.id ? call : c)) : [call, ...prev];
+          });
+          if (!activeCallSessionRef.current && call.initiatorId !== profileRef.current?.id) {
+            setIncomingCall(call);
+          }
+        };
+
+        const onCallUpdated = (call: CallSessionDTO) => {
+          const isLive = call.status === 'ringing' || call.status === 'active';
+          setActiveCalls((prev) => {
+            if (!isLive) return prev.filter((c) => c.id !== call.id);
+            const exists = prev.some((c) => c.id === call.id);
+            return exists ? prev.map((c) => (c.id === call.id ? call : c)) : [call, ...prev];
+          });
+          setActiveCallSession((prev) =>
+            prev && prev.call.id === call.id ? { ...prev, call } : prev,
+          );
+          setIncomingCall((prev) => (prev && prev.id === call.id ? call : prev));
+        };
+
+        const onCallEnded = (call: CallSessionDTO) => {
+          setActiveCalls((prev) => prev.filter((c) => c.id !== call.id));
+          setIncomingCall((prev) => (prev && prev.id === call.id ? null : prev));
+          setActiveCallSession((prev) => {
+            if (prev && prev.call.id === call.id) {
+              showToast(
+                call.status === 'declined'
+                  ? 'Call declined.'
+                  : call.status === 'missed'
+                    ? 'No answer.'
+                    : 'Call ended.',
+              );
+              return null;
+            }
+            return prev;
+          });
+          fetchCallsData();
+          fetchConversations();
+        };
+
+        const onKeysUpdated = (payload: { userId?: number }) => {
+          if (payload?.userId) {
+            fetchPeerKeyBundle(payload.userId);
+          }
+        };
+
+        socket.on('connect', onConnect);
+        socket.on('disconnect', onDisconnect);
+        socket.on('message:new', onMessageNew);
+        socket.on('message:updated', onMessageUpdated);
+        socket.on('message:delivered', onMessageDelivered);
+        socket.on('message:read', onMessageRead);
+        socket.on('message:reactions', onReactions);
+        socket.on('conversation:pins', onPins);
+        socket.on('typing:update', onTypingUpdate);
+        socket.on('presence:update', onPresence);
+        socket.on('poll:updated', onPollUpdated);
+        socket.on('conversations:refresh', fetchConversations);
+        socket.on('call:incoming', onCallIncoming);
+        socket.on('call:updated', onCallUpdated);
+        socket.on('call:ended', onCallEnded);
+        socket.on('status:updated', fetchStatusFeed);
+        socket.on('status:viewed', fetchStatusFeed);
+        socket.on('channels:refresh', fetchChannels);
+        socket.on('keys:updated', onKeysUpdated);
+
+        if (socket.connected) onConnect();
+      })
+      .catch(() => {
+        setSocketConnected(false);
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [
+    profile?.onboarded,
+    fetchConversations,
+    fetchCallsData,
+    fetchStatusFeed,
+    fetchChannels,
+    fetchPeerKeyBundle,
+    decryptSingleMessage,
+    flushOfflineQueue,
+    showToast,
+  ]);
+
+  // Load messages, fetch peer E2EE keys, and mark read whenever active conversation changes
+  useEffect(() => {
+    if (!activeConvId || !profile?.onboarded) return;
+    fetchMessages(activeConvId);
+    const activeConv = conversationsRef.current.find((c) => c.id === activeConvId);
+    if (activeConv?.type === 'dm' && activeConv.otherUser?.id) {
+      fetchPeerKeyBundle(activeConv.otherUser.id);
+    }
+    const socket = getPulseSocket();
+    if (socket?.connected) {
+      socket.emit('conversation:join', { conversationId: activeConvId });
+      socket.emit('message:read', { conversationId: activeConvId });
+    } else {
+      authFetch(`/api/conversations/${activeConvId}/read`, { method: 'POST' }).catch(() => {});
+    }
+    setConversations((prev) =>
+      prev.map((c) => (c.id === activeConvId ? { ...c, unreadCount: 0 } : c)),
+    );
+  }, [activeConvId, profile?.onboarded, fetchMessages, fetchPeerKeyBundle]);
+
+  // Handlers
+  function handleDraftChange(convId: number, text: string) {
+    setLocalDrafts((prev) => ({ ...prev, [convId]: text }));
+    saveLocalDraft(convId, text);
+
+    if (draftSyncTimerRef.current[convId]) {
+      window.clearTimeout(draftSyncTimerRef.current[convId]);
+    }
+    draftSyncTimerRef.current[convId] = window.setTimeout(() => {
+      authFetch(`/api/conversations/${convId}/member`, {
+        method: 'PATCH',
+        body: JSON.stringify({ draftText: text }),
+      }).catch(() => {});
+    }, 650);
+  }
+
+  function handleTypingActivity() {
+    if (!activeConvId) return;
+    const socket = getPulseSocket();
+    if (!socket?.connected) return;
+
+    if (!selfTypingActiveRef.current) {
+      selfTypingActiveRef.current = true;
+      socket.emit('typing:start', { conversationId: activeConvId });
+    }
+    if (selfTypingTimerRef.current) {
+      window.clearTimeout(selfTypingTimerRef.current);
+    }
+    selfTypingTimerRef.current = window.setTimeout(() => {
+      selfTypingActiveRef.current = false;
+      socket.emit('typing:stop', { conversationId: activeConvId });
+    }, 2000);
+  }
+
+  async function handleSendRichMessage(payload: RichMessagePayload) {
+    if (!activeConvId || !profile) return;
+    const convId = activeConvId;
+    const activeConv = conversationsRef.current.find((c) => c.id === convId) ?? null;
+    if (activeConv?.isBlockedByMe || activeConv?.isBlockedByOther) {
+      showToast('Messaging is disabled while this contact is blocked.');
+      return;
+    }
+
+    const clientMsgId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+
+    if (payload.type === 'text') {
+      setLocalDrafts((prev) => {
+        const next = { ...prev };
+        delete next[convId];
+        return next;
+      });
+      saveLocalDraft(convId, '');
+    }
+
+    if (selfTypingActiveRef.current) {
+      selfTypingActiveRef.current = false;
+      getPulseSocket()?.emit('typing:stop', { conversationId: convId });
+    }
+
+    // Phase 4: Transparent Web Crypto E2EE for 1:1 DMs and Saved Notes text messages
+    let encrypted = false;
+    let ciphertext: string | null = null;
+    const myKeyPair = localKeyPairRef.current;
+    if (payload.type === 'text' && myKeyPair && activeConv) {
+      try {
+        let peerPublicJwk: JsonWebKey | null = null;
+        if (activeConv.type === 'self') {
+          peerPublicJwk = myKeyPair.publicJwk;
+        } else if (activeConv.type === 'dm' && activeConv.otherUser?.id) {
+          const peerBundles = peerKeyBundlesRef.current[activeConv.otherUser.id];
+          const primaryBundle = peerBundles?.[0];
+          if (primaryBundle?.identityPublicKeyJwk) {
+            peerPublicJwk = JSON.parse(primaryBundle.identityPublicKeyJwk) as JsonWebKey;
+          }
+        }
+        if (peerPublicJwk) {
+          ciphertext = await encryptDirectMessage({
+            plaintext: payload.body,
+            conversationId: convId,
+            myPrivateJwk: myKeyPair.privateJwk,
+            myPublicJwk: myKeyPair.publicJwk,
+            peerPublicJwk,
+          });
+          encrypted = true;
+        }
+      } catch {
+        encrypted = false;
+        ciphertext = null;
+      }
+    }
+
+    const socket = getPulseSocket();
+    const isOnline = Boolean(socket?.connected);
+
+    const optimistic: MessageDTO = {
+      id: -Date.now(),
+      clientMsgId,
+      conversationId: convId,
+      senderId: profile.id,
+      senderName: profile.displayName,
+      senderAvatarUrl: profile.avatarUrl,
+      type: payload.type,
+      body: payload.body,
+      encrypted,
+      ciphertext,
+      expiresAt:
+        activeConv && activeConv.disappearingTtlSec > 0
+          ? new Date(Date.now() + activeConv.disappearingTtlSec * 1000).toISOString()
+          : null,
+      metadata: payload.metadata ?? null,
+      mentions: payload.mentions ?? [],
+      attachment: payload.attachment ?? null,
+      poll: null,
+      replyToId: payload.replyTo?.id ?? null,
+      replyTo: payload.replyTo
+        ? {
+            id: payload.replyTo.id,
+            senderId: payload.replyTo.senderId,
+            senderName: payload.replyTo.senderName,
+            type: payload.replyTo.type,
+            body: payload.replyTo.body,
+            deletedForEveryoneAt: payload.replyTo.deletedForEveryoneAt,
+          }
+        : null,
+      forwardedFromId: null,
+      isForwarded: false,
+      editedAt: null,
+      deletedForEveryoneAt: null,
+      createdAt: nowIso,
+      status: isOnline ? 'sending' : 'queued',
+      reactions: [],
+      isStarred: false,
+      isPinned: false,
+    };
+
+    setMessagesByConv((prev) => ({
+      ...prev,
+      [convId]: [...(prev[convId] ?? []), optimistic],
+    }));
+
+    if (!isOnline || !socket) {
+      const nextQueue = enqueueOfflineMessage({
+        clientMsgId,
+        conversationId: convId,
+        type: payload.type,
+        body: payload.body,
+        metadata: payload.metadata ?? null,
+        mentions: payload.mentions ?? [],
+        uploadId: payload.uploadId ?? null,
+        replyToId: payload.replyTo?.id ?? null,
+        forwardedFromId: null,
+        isForwarded: false,
+        createdAt: nowIso,
+      });
+      setQueuedCount(nextQueue.length);
+      return;
+    }
+
+    socket.emit(
+      'message:send',
+      {
+        clientMsgId,
+        conversationId: convId,
+        type: payload.type,
+        body: encrypted ? '' : payload.body,
+        encrypted,
+        ciphertext,
+        metadata: payload.metadata ?? null,
+        mentions: payload.mentions ?? [],
+        uploadId: payload.uploadId ?? null,
+        replyToId: payload.replyTo?.id ?? null,
+      },
+      async (ack?: { ok: boolean; message?: MessageDTO; error?: string }) => {
+        if (ack?.ok && ack.message) {
+          const confirmed = await decryptSingleMessage(ack.message);
+          setMessagesByConv((prev) => {
+            const list = prev[convId] ?? [];
+            const idx = list.findIndex(
+              (m) => m.clientMsgId === confirmed.clientMsgId || m.id === confirmed.id,
+            );
+            if (idx >= 0) {
+              const copy = [...list];
+              copy[idx] = confirmed;
+              return { ...prev, [convId]: copy };
+            }
+            return { ...prev, [convId]: [...list, confirmed] };
+          });
+          fetchConversations();
+        } else {
+          if (ack?.error && (ack.error.includes('blocked') || ack.error.includes('cannot send'))) {
+            setMessagesByConv((prev) => ({
+              ...prev,
+              [convId]: (prev[convId] ?? []).filter((m) => m.clientMsgId !== clientMsgId),
+            }));
+            showToast(ack.error);
+            return;
+          }
+          const nextQueue = enqueueOfflineMessage({
+            clientMsgId,
+            conversationId: convId,
+            type: payload.type,
+            body: payload.body,
+            metadata: payload.metadata ?? null,
+            mentions: payload.mentions ?? [],
+            uploadId: payload.uploadId ?? null,
+            replyToId: payload.replyTo?.id ?? null,
+            forwardedFromId: null,
+            isForwarded: false,
+            createdAt: nowIso,
+          });
+          setQueuedCount(nextQueue.length);
+          showToast(ack?.error ?? 'Message queued — will retry automatically.');
+        }
+      },
+    );
+  }
+
+  function handleSendMessage(body: string, replyTo: MessageDTO | null, mentions?: string[]) {
+    handleSendRichMessage({
+      type: 'text',
+      body,
+      replyTo,
+      mentions: mentions ?? [],
+    });
+  }
+
+  async function handleCreatePoll(payload: {
+    question: string;
+    options: string[];
+    allowMultiple: boolean;
+  }) {
+    if (!activeConvId) return;
+    const res = await authFetch(`/api/conversations/${activeConvId}/polls`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const msg: MessageDTO = data.message;
+      setMessagesByConv((prev) => {
+        const list = prev[msg.conversationId] ?? [];
+        if (list.some((m) => m.id === msg.id)) return prev;
+        return { ...prev, [msg.conversationId]: [...list, msg] };
+      });
+      fetchConversations();
+    } else {
+      showToast('Could not create poll.');
+    }
+  }
+
+  async function handleVotePoll(pollId: number, optionId: number) {
+    const res = await authFetch(`/api/polls/${pollId}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ optionId }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setMessagesByConv((prev) => {
+        const list = prev[data.conversationId];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [data.conversationId]: list.map((m) =>
+            m.id === data.messageId ? { ...m, poll: data.poll } : m,
+          ),
+        };
+      });
+    }
+  }
+
+  async function handleEditMessage(messageId: number, newBody: string) {
+    const res = await authFetch(`/api/messages/${messageId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ body: newBody }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const updated: MessageDTO = data.message;
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [updated.conversationId]: (prev[updated.conversationId] ?? []).map((m) =>
+          m.id === updated.id ? updated : m,
+        ),
+      }));
+    } else {
+      showToast('Could not edit that message.');
+    }
+  }
+
+  async function handleDeleteForMe(msg: MessageDTO) {
+    const res = await authFetch(`/api/messages/${msg.id}?scope=me`, { method: 'DELETE' });
+    if (res.ok) {
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [msg.conversationId]: (prev[msg.conversationId] ?? []).filter((m) => m.id !== msg.id),
+      }));
+      fetchConversations();
+    }
+  }
+
+  async function handleDeleteForEveryone(msg: MessageDTO) {
+    const res = await authFetch(`/api/messages/${msg.id}?scope=everyone`, { method: 'DELETE' });
+    if (res.ok) {
+      const data = await res.json();
+      const updated: MessageDTO = data.message;
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [msg.conversationId]: (prev[msg.conversationId] ?? []).map((m) =>
+          m.id === updated.id ? updated : m,
+        ),
+      }));
+      fetchConversations();
+    }
+  }
+
+  async function handleConfirmForward(targetConversationId: number, msg: MessageDTO) {
+    const clientMsgId = crypto.randomUUID();
+    const res = await authFetch(`/api/conversations/${targetConversationId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        clientMsgId,
+        type: msg.type === 'poll' || msg.type === 'system' ? 'text' : msg.type,
+        body: msg.body,
+        metadata: msg.metadata ?? null,
+        forwardedFromId: msg.id,
+        isForwarded: true,
+      }),
+    });
+    if (res.ok) {
+      showToast('Message forwarded.');
+      setActiveConvId(targetConversationId);
+      fetchConversations();
+    }
+  }
+
+  async function handleToggleReaction(msgId: number, emoji: string) {
+    const res = await authFetch(`/api/messages/${msgId}/react`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji }),
+    });
+    if (res.ok && activeConvId) {
+      const data = await res.json();
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [activeConvId]: (prev[activeConvId] ?? []).map((m) =>
+          m.id === msgId ? { ...m, reactions: data.reactions } : m,
+        ),
+      }));
+    }
+  }
+
+  async function handleToggleStar(msgId: number) {
+    const res = await authFetch(`/api/messages/${msgId}/star`, { method: 'POST' });
+    if (res.ok && activeConvId) {
+      const data = await res.json();
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [activeConvId]: (prev[activeConvId] ?? []).map((m) =>
+          m.id === msgId ? { ...m, isStarred: data.isStarred } : m,
+        ),
+      }));
+      showToast(data.isStarred ? 'Message starred.' : 'Removed from starred.');
+    }
+  }
+
+  async function handleTogglePinMessage(msgId: number) {
+    if (!activeConvId) return;
+    const res = await authFetch(`/api/messages/${msgId}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ conversationId: activeConvId }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const pinnedIds = new Set<number>(
+        (data.pinnedMessages as MessageDTO[]).map((m) => m.id),
+      );
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === activeConvId ? { ...c, pinnedMessages: data.pinnedMessages } : c,
+        ),
+      );
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [activeConvId]: (prev[activeConvId] ?? []).map((m) => ({
+          ...m,
+          isPinned: pinnedIds.has(m.id),
+        })),
+      }));
+    }
+  }
+
+  async function handleTogglePinConversation(convId: number, currentlyPinned: boolean) {
+    const res = await authFetch(`/api/conversations/${convId}/member`, {
+      method: 'PATCH',
+      body: JSON.stringify({ pinned: !currentlyPinned }),
+    });
+    if (res.ok) {
+      fetchConversations();
+    }
+  }
+
+  async function handleToggleMuteConversation(convId: number, currentlyMuted: boolean) {
+    const mutedUntil = currentlyMuted
+      ? null
+      : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const res = await authFetch(`/api/conversations/${convId}/member`, {
+      method: 'PATCH',
+      body: JSON.stringify({ mutedUntil }),
+    });
+    if (res.ok) {
+      fetchConversations();
+      showToast(currentlyMuted ? 'Notifications unmuted.' : 'Muted for 7 days.');
+    }
+  }
+
+  async function handleStartDmChat(targetUserId: number) {
+    const res = await authFetch('/api/conversations/dm', {
+      method: 'POST',
+      body: JSON.stringify({ targetUserId }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      await fetchConversations();
+      setActiveTab('chats');
+      setActiveConvId(data.conversationId);
+    }
+  }
+
+  async function handleStartCall(conversationId: number, kind: CallKind) {
+    if (activeCallSessionRef.current) {
+      showToast('End your current call before starting a new one.');
+      return;
+    }
+    try {
+      const res = await authFetch('/api/calls/start', {
+        method: 'POST',
+        body: JSON.stringify({ conversationId, kind }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error ?? 'Could not start call.');
+        return;
+      }
+      const started: CallSessionDTO = data.call;
+      setIncomingCall(null);
+      setActiveCallSession({ call: started, initialVideo: kind === 'video' });
+      fetchCallsData();
+    } catch {
+      showToast('Network error starting call.');
+    }
+  }
+
+  async function handleJoinCall(call: CallSessionDTO, withVideo?: boolean) {
+    if (activeCallSessionRef.current && activeCallSessionRef.current.call.id !== call.id) {
+      showToast('End your current call before joining another.');
+      return;
+    }
+    try {
+      const res = await authFetch(`/api/calls/${call.id}/join`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error ?? 'Could not join call.');
+        setIncomingCall(null);
+        fetchCallsData();
+        return;
+      }
+      setIncomingCall(null);
+      setActiveCallSession({
+        call: data.call,
+        initialVideo: withVideo ?? call.kind === 'video',
+      });
+      fetchCallsData();
+    } catch {
+      showToast('Network error joining call.');
+    }
+  }
+
+  async function handleDeclineCall(call: CallSessionDTO) {
+    setIncomingCall((prev) => (prev && prev.id === call.id ? null : prev));
+    try {
+      await authFetch(`/api/calls/${call.id}/decline`, { method: 'POST' });
+      fetchCallsData();
+    } catch {
+      // Ignore transient failure
+    }
+  }
+
+  async function handleEndActiveCall() {
+    const current = activeCallSessionRef.current;
+    if (!current) return;
+    setActiveCallSession(null);
+    try {
+      await authFetch(`/api/calls/${current.call.id}/end`, { method: 'POST' });
+      fetchCallsData();
+      fetchConversations();
+    } catch {
+      // Ignore transient failure
+    }
+  }
+
+  async function handleChangeDisappearingTtl(conversationId: number, ttlSec: number) {
+    const res = await authFetch(`/api/conversations/${conversationId}/disappearing`, {
+      method: 'PATCH',
+      body: JSON.stringify({ ttlSec }),
+    });
+    if (res.ok) {
+      await fetchConversations();
+      showToast(
+        ttlSec === 0
+          ? 'Disappearing messages turned off.'
+          : `Disappearing messages set to ${formatDisappearingTtl(ttlSec)}.`,
+      );
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.error ?? 'Could not update disappearing timer.');
+    }
+  }
+
+  async function handleSetThreadWallpaper(conversationId: number, wallpaperId: string | null) {
+    setConversations((prev) =>
+      prev.map((c) => (c.id === conversationId ? { ...c, chatWallpaper: wallpaperId } : c)),
+    );
+    try {
+      const res = await authFetch(`/api/conversations/${conversationId}/member`, {
+        method: 'PATCH',
+        body: JSON.stringify({ chatWallpaper: wallpaperId }),
+      });
+      if (res.ok) {
+        showToast(
+          wallpaperId
+            ? `Wallpaper set to ${getWallpaperById(wallpaperId).name}.`
+            : 'Chat wallpaper reset to default.',
+        );
+      } else {
+        await fetchConversations();
+        showToast('Could not save chat wallpaper.');
+      }
+    } catch {
+      await fetchConversations();
+      showToast('Network error saving chat wallpaper.');
+    }
+  }
+
+  async function handleSetDefaultWallpaper(wallpaperId: string) {
+    setProfile((prev) => (prev ? { ...prev, chatWallpaper: wallpaperId } : prev));
+    try {
+      const res = await authFetch('/api/users/me', {
+        method: 'PATCH',
+        body: JSON.stringify({ chatWallpaper: wallpaperId }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setProfile(data.user);
+        showToast(`Default wallpaper set to ${getWallpaperById(wallpaperId).name}.`);
+      } else {
+        showToast('Could not update default wallpaper.');
+      }
+    } catch {
+      showToast('Network error updating default wallpaper.');
+    }
+  }
+
+  async function handleToggleBlockUser(targetUserId: number, currentlyBlocked: boolean) {
+    const res = await authFetch(`/api/safety/blocks/${targetUserId}`, {
+      method: currentlyBlocked ? 'DELETE' : 'POST',
+    });
+    if (res.ok) {
+      await fetchConversations();
+      showToast(currentlyBlocked ? 'Contact unblocked.' : 'Contact blocked.');
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.error ?? 'Could not update block status.');
+    }
+  }
+
+  async function handleSignOut() {
+    setIsAppLocked(false);
+    disconnectPulseSocket();
+    await logOut();
+    setProfile(null);
+    setConversations([]);
+    setMessagesByConv({});
+    setActiveConvId(null);
+    setCallHistory([]);
+    setActiveCalls([]);
+    setIncomingCall(null);
+    setActiveCallSession(null);
+    setMyStories([]);
+    setContactStatusGroups([]);
+    setChannels([]);
+    setLocalKeyPair(null);
+    setPeerKeyBundles({});
+    setSocketConnected(false);
+    setActiveTab('chats');
+  }
+
+  // Loading gate
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#090E1A] flex items-center justify-center">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white font-display font-bold flex items-center justify-center">
+            P
+          </div>
+          <span className="font-display font-semibold text-base text-[#0F172A] dark:text-[#F8FAFC]">
+            Loading Pulse…
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!profile) {
+    return (
+      <AuthGate
+        mode="signin"
+        userProfile={null}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onAuthenticated={(user) => {
+          setAuthReady(true);
+          loadSignedInWorkspace(user);
+        }}
+        onOnboardingComplete={setProfile}
+      />
+    );
+  }
+
+  if (!profile.onboarded) {
+    return (
+      <AuthGate
+        mode="onboarding"
+        userProfile={profile}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onAuthenticated={(user) => loadSignedInWorkspace(user)}
+        onOnboardingComplete={(updated) => {
+          setProfile(updated);
+          fetchConversations();
+        }}
+      />
+    );
+  }
+
+  const activeConversation = conversations.find((c) => c.id === activeConvId) ?? null;
+  const activeMessages = activeConvId ? (messagesByConv[activeConvId] ?? []) : [];
+  const activeTypingUsers = activeConvId !== null ? (typingByConv[activeConvId] ?? []) : [];
+  const unreadTotal = conversations.reduce((sum, c) => sum + c.unreadCount, 0);
+  const unseenStatusTotal = contactStatusGroups.reduce((sum, g) => sum + g.unseenCount, 0);
+
+  const activePeerBundle =
+    activeConversation?.type === 'dm' && activeConversation.otherUser?.id
+      ? (peerKeyBundles[activeConversation.otherUser.id]?.[0] ?? null)
+      : null;
+  let activePeerPublicJwk: JsonWebKey | null = null;
+  if (activePeerBundle?.identityPublicKeyJwk) {
+    try {
+      activePeerPublicJwk = JSON.parse(activePeerBundle.identityPublicKeyJwk) as JsonWebKey;
+    } catch {
+      activePeerPublicJwk = null;
+    }
+  }
+  const activeConvE2eeReady = Boolean(
+    localKeyPair &&
+      (activeConversation?.type === 'self' ||
+        (activeConversation?.type === 'dm' && activePeerPublicJwk)),
+  );
+
+  const mobileShowingThread = activeTab === 'chats' && activeConvId !== null;
+
+  return (
+    <div className="h-[100dvh] w-full overflow-hidden bg-[#F8FAFC] dark:bg-[#090E1A] text-[#0F172A] dark:text-[#F8FAFC] flex flex-col lg:flex-row">
+      {/* Desktop Left Navigation Rail */}
+      <nav
+        aria-label="Primary navigation"
+        className="hidden lg:flex w-[70px] shrink-0 h-full bg-white dark:bg-[#111827] border-r border-slate-200 dark:border-slate-800 flex-col items-center justify-between py-4"
+      >
+        <div className="flex flex-col items-center gap-4">
+          <button
+            type="button"
+            onClick={() => setActiveTab('chats')}
+            className="w-10 h-10 rounded-xl bg-indigo-600 dark:bg-indigo-500 text-white font-display font-bold text-lg flex items-center justify-center cursor-pointer"
+            title="Pulse"
+          >
+            P
+          </button>
+
+          <div className="mt-2 flex flex-col items-center gap-1.5">
+            {(
+              [
+                { id: 'chats', label: t(profile.locale, 'nav.chats'), icon: MessageSquare, badge: unreadTotal },
+                { id: 'status', label: t(profile.locale, 'nav.updates'), icon: CircleDashed, badge: unseenStatusTotal },
+                { id: 'calls', label: t(profile.locale, 'nav.calls'), icon: Phone, badge: activeCalls.length },
+                { id: 'settings', label: t(profile.locale, 'nav.settings'), icon: Settings, badge: 0 },
+                ...(profile.role === 'admin'
+                  ? [{ id: 'admin' as const, label: 'Admin', icon: Shield, badge: 0 }]
+                  : []),
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  title={item.label}
+                  aria-label={item.label}
+                  className={`relative w-11 h-11 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
+                      : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  {item.badge > 0 && (
+                    <span className="absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white text-[10px] font-mono tabular-nums flex items-center justify-center">
+                      {item.badge > 9 ? '9+' : item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-col items-center gap-3">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            aria-label="Toggle theme"
+            className="w-10 h-10 rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center cursor-pointer"
+          >
+            {theme === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            title={profile.displayName}
+            className="rounded-full cursor-pointer"
+          >
+            <Avatar name={profile.displayName} src={profile.avatarUrl} size="sm" />
+          </button>
+        </div>
+      </nav>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+        {maintenanceNotice && (
+          <div className="shrink-0 bg-amber-50 dark:bg-amber-500/10 border-b border-amber-200 dark:border-amber-500/25 px-4 py-1.5 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-center gap-2">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{maintenanceNotice}</span>
+          </div>
+        )}
+        <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden">
+        {syncError && (
+          <div className="fixed top-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs shadow-lg">
+            {syncError}
+          </div>
+        )}
+
+        {activeTab === 'chats' && (
+          <>
+            {/* Conversation List Pane */}
+            <div
+              className={`${
+                mobileShowingThread ? 'hidden lg:flex' : 'flex'
+              } w-full lg:w-auto h-full pb-16 lg:pb-0`}
+            >
+              <InboxPane
+                conversations={conversations}
+                loading={loadingConversations}
+                activeConversationId={activeConvId}
+                currentUserId={profile.id}
+                typingByConversation={typingByConv}
+                localDrafts={localDrafts}
+                onSelectConversation={(id) => {
+                  setActiveConvId(id);
+                  setInfoDrawerOpen(false);
+                }}
+                onOpenNewChat={() => setNewChatOpen(true)}
+                onOpenNewGroup={() => {
+                  setCreateGroupCommunityId(null);
+                  setCreateGroupOpen(true);
+                }}
+                onOpenCommunities={() => {
+                  fetchCommunities();
+                  setCommunitiesOpen(true);
+                }}
+                onOpenJoinInvite={() => {
+                  setInitialInviteCode(undefined);
+                  setJoinInviteOpen(true);
+                }}
+                onTogglePinConversation={handleTogglePinConversation}
+              />
+            </div>
+
+            {/* Active Thread Pane */}
+            <div
+              className={`${
+                mobileShowingThread ? 'flex' : 'hidden lg:flex'
+              } flex-1 min-w-0 h-full`}
+            >
+              {activeConversation ? (
+                <>
+                  <ChatThread
+                    conversation={activeConversation}
+                    messages={activeMessages}
+                    loadingMessages={loadingMessages}
+                    hasMoreHistory={Boolean(hasMoreByConv[activeConversation.id])}
+                    currentUser={profile}
+                    typingUserIds={activeTypingUsers}
+                    socketConnected={socketConnected}
+                    queuedCount={queuedCount}
+                    draftText={localDrafts[activeConversation.id] ?? ''}
+                    onDraftChange={(text) => handleDraftChange(activeConversation.id, text)}
+                    onSendMessage={handleSendMessage}
+                    onSendRichMessage={handleSendRichMessage}
+                    onCreatePoll={handleCreatePoll}
+                    onVotePoll={handleVotePoll}
+                    onStartDmWithUser={handleStartDmChat}
+                    onEditMessage={handleEditMessage}
+                    onDeleteForMe={handleDeleteForMe}
+                    onDeleteForEveryone={handleDeleteForEveryone}
+                    onForwardMessage={setForwardingMessage}
+                    onToggleReaction={handleToggleReaction}
+                    onToggleStar={handleToggleStar}
+                    onTogglePin={handleTogglePinMessage}
+                    onTypingActivity={handleTypingActivity}
+                    onLoadEarlier={() => {
+                      const oldest = activeMessages.find((m) => m.id > 0);
+                      if (oldest) fetchMessages(activeConversation.id, oldest.id);
+                    }}
+                    onBackMobile={() => setActiveConvId(null)}
+                    onToggleInfoDrawer={() => setInfoDrawerOpen((v) => !v)}
+                    infoDrawerOpen={infoDrawerOpen}
+                    activeCallInThread={
+                      activeCalls.find(
+                        (c) =>
+                          c.conversationId === activeConversation.id &&
+                          activeCallSession?.call.id !== c.id,
+                      ) ?? null
+                    }
+                    onStartCall={handleStartCall}
+                    onJoinCall={(c) => handleJoinCall(c)}
+                    isE2eeActive={activeConvE2eeReady}
+                    onOpenSafetyNumber={() => setSafetyModalOpen(true)}
+                    onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
+                    onUnblockContact={(uid) => handleToggleBlockUser(uid, true)}
+                  />
+
+                  {infoDrawerOpen && (
+                    <div className="fixed inset-0 z-40 lg:static lg:inset-auto flex justify-end bg-slate-950/40 lg:bg-transparent">
+                      <ContactDrawer
+                        conversation={activeConversation}
+                        messages={activeMessages}
+                        currentUserId={profile.id}
+                        isE2eeActive={activeConvE2eeReady}
+                        onClose={() => setInfoDrawerOpen(false)}
+                        onTogglePinConversation={handleTogglePinConversation}
+                        onToggleMuteConversation={handleToggleMuteConversation}
+                        onJumpToMessage={(msgId) => {
+                          setInfoDrawerOpen(false);
+                          document
+                            .getElementById(`msg-${msgId}`)
+                            ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }}
+                        onConversationUpdated={fetchConversations}
+                        onLeftGroup={(leftId) => {
+                          setInfoDrawerOpen(false);
+                          if (activeConvId === leftId) setActiveConvId(null);
+                          fetchConversations();
+                          showToast('Left group.');
+                        }}
+                        onStartDmWithUser={handleStartDmChat}
+                        onOpenSafetyNumber={() => setSafetyModalOpen(true)}
+                        defaultWallpaper={profile.chatWallpaper ?? DEFAULT_WALLPAPER_ID}
+                        onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
+                        onChangeDisappearingTtl={handleChangeDisappearingTtl}
+                        onToggleBlockUser={handleToggleBlockUser}
+                        onOpenReportModal={() => setReportModalOpen(true)}
+                      />
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                  <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center font-display font-bold text-xl">
+                    P
+                  </div>
+                  <h2 className="mt-4 font-display text-xl font-semibold">
+                    Select a conversation
+                  </h2>
+                  <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400 max-w-sm">
+                    Pick a chat or group from your inbox, share media and polls, or start a new
+                    conversation.
+                  </p>
+                  <div className="mt-5 flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setNewChatOpen(true)}
+                      className="min-h-[44px] px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium cursor-pointer"
+                    >
+                      New chat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreateGroupCommunityId(null);
+                        setCreateGroupOpen(true);
+                      }}
+                      className="min-h-[44px] px-5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium cursor-pointer"
+                    >
+                      New group
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {activeTab === 'status' && (
+          <UpdatesView
+            currentUser={profile}
+            myStories={myStories}
+            contactStatusGroups={contactStatusGroups}
+            channels={channels}
+            loading={loadingUpdates}
+            onRefreshStatus={fetchStatusFeed}
+            onRefreshChannels={fetchChannels}
+            onShowToast={showToast}
+          />
+        )}
+
+        {activeTab === 'calls' && (
+          <CallsView
+            callHistory={callHistory}
+            activeCalls={activeCalls.filter((c) => activeCallSession?.call.id !== c.id)}
+            conversations={conversations}
+            loading={loadingCalls}
+            onStartCall={handleStartCall}
+            onJoinCall={(c) => handleJoinCall(c)}
+            onOpenConversation={(convId) => {
+              setActiveTab('chats');
+              setActiveConvId(convId);
+            }}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            user={profile}
+            theme={theme}
+            localFingerprint={localKeyPair?.fingerprint}
+            conversations={conversations}
+            messagesByConv={messagesByConv}
+            onToggleTheme={toggleTheme}
+            onProfileUpdated={setProfile}
+            onSignOut={handleSignOut}
+            onOpenConversation={(convId) => {
+              setActiveTab('chats');
+              setActiveConvId(convId);
+            }}
+            onLockAppNow={() => setIsAppLocked(true)}
+            onUnblockContact={(uid) => handleToggleBlockUser(uid, true)}
+            onShowToast={showToast}
+          />
+        )}
+        {activeTab === 'admin' && profile.role === 'admin' && (
+          <AdminDashboard
+            currentUser={profile}
+            onMaintenanceNoticeChanged={setMaintenanceNotice}
+            onShowToast={showToast}
+          />
+        )}
+        </div>
+      </div>
+
+      {/* Mobile Fixed Bottom Navigation Bar (hidden when inside an active thread) */}
+      {!mobileShowingThread && (
+        <nav
+          aria-label="Mobile navigation"
+          className={`lg:hidden fixed bottom-0 left-0 right-0 z-30 h-16 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid items-center ${
+            profile.role === 'admin' ? 'grid-cols-5' : 'grid-cols-4'
+          }`}
+        >
+          {(
+            [
+              { id: 'chats', label: t(profile.locale, 'nav.chats'), icon: MessageSquare, badge: unreadTotal },
+              { id: 'status', label: t(profile.locale, 'nav.updates'), icon: CircleDashed, badge: unseenStatusTotal },
+              { id: 'calls', label: t(profile.locale, 'nav.calls'), icon: Phone, badge: activeCalls.length },
+              { id: 'settings', label: t(profile.locale, 'nav.settings'), icon: Settings, badge: 0 },
+              ...(profile.role === 'admin'
+                ? [{ id: 'admin' as const, label: 'Admin', icon: Shield, badge: 0 }]
+                : []),
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  isActive
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <div className="relative">
+                  <Icon className="w-5 h-5" />
+                  {tab.badge > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white text-[10px] font-mono tabular-nums flex items-center justify-center">
+                      {tab.badge > 9 ? '9+' : tab.badge}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[11px] font-medium tracking-tight">{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
+      {/* Modals */}
+      <NewChatModal
+        open={newChatOpen}
+        currentUser={profile}
+        theme={theme}
+        onClose={() => setNewChatOpen(false)}
+        onStartChat={handleStartDmChat}
+      />
+
+      <ForwardModal
+        message={forwardingMessage}
+        conversations={conversations}
+        onClose={() => setForwardingMessage(null)}
+        onConfirmForward={handleConfirmForward}
+      />
+
+      <CreateGroupModal
+        open={createGroupOpen}
+        communities={communities}
+        defaultCommunityId={createGroupCommunityId}
+        onClose={() => setCreateGroupOpen(false)}
+        onGroupCreated={async (conversationId) => {
+          await Promise.all([fetchConversations(), fetchCommunities()]);
+          setActiveTab('chats');
+          setActiveConvId(conversationId);
+          showToast('Group created.');
+        }}
+      />
+
+      <JoinInviteModal
+        open={joinInviteOpen}
+        initialCode={initialInviteCode}
+        onClose={() => setJoinInviteOpen(false)}
+        onJoined={async (conversationId) => {
+          await fetchConversations();
+          setActiveTab('chats');
+          setActiveConvId(conversationId);
+          showToast('Joined group.');
+        }}
+      />
+
+      <CommunitiesModal
+        open={communitiesOpen}
+        communities={communities}
+        onClose={() => setCommunitiesOpen(false)}
+        onRefreshCommunities={async () => {
+          await Promise.all([fetchCommunities(), fetchConversations()]);
+        }}
+        onOpenGroup={async (conversationId) => {
+          await fetchConversations();
+          setActiveTab('chats');
+          setActiveConvId(conversationId);
+        }}
+        onCreateGroupInCommunity={(communityId) => {
+          setCreateGroupCommunityId(communityId);
+          setCreateGroupOpen(true);
+        }}
+      />
+
+      {/* Phase 3 Incoming & Active Call Overlays */}
+      {incomingCall && !activeCallSession && (
+        <IncomingCallModal
+          call={incomingCall}
+          onAccept={(c, withVideo) => handleJoinCall(c, withVideo)}
+          onDecline={handleDeclineCall}
+        />
+      )}
+
+      {activeCallSession && (
+        <ActiveCallStudio
+          call={activeCallSession.call}
+          currentUser={profile}
+          initialVideo={activeCallSession.initialVideo}
+          onEndCall={handleEndActiveCall}
+        />
+      )}
+
+      {/* Phase 4 Security & Privacy Overlays */}
+      {activeConversation && activeConversation.type === 'dm' && (
+        <>
+          <SafetyNumberModal
+            open={safetyModalOpen}
+            contactName={activeConversation.title}
+            myPublicJwk={localKeyPair?.publicJwk ?? null}
+            peerPublicJwk={activePeerPublicJwk}
+            myFingerprint={localKeyPair?.fingerprint ?? ''}
+            peerFingerprint={activePeerBundle?.fingerprint ?? null}
+            theme={theme}
+            onClose={() => setSafetyModalOpen(false)}
+          />
+          <ReportContactModal
+            open={reportModalOpen}
+            targetUserId={activeConversation.otherUser?.id ?? null}
+            conversationId={activeConversation.id}
+            contactName={activeConversation.title}
+            onClose={() => setReportModalOpen(false)}
+            onReported={(blocked) => {
+              fetchConversations();
+              showToast(
+                blocked
+                  ? 'Report submitted and contact blocked.'
+                  : 'Report submitted confidentially.',
+              );
+            }}
+          />
+        </>
+      )}
+
+      {/* Chat Wallpaper Picker Modal */}
+      {activeConversation && (
+        <WallpaperPickerModal
+          open={wallpaperModalOpen}
+          conversationTitle={activeConversation.title}
+          currentThreadWallpaper={activeConversation.chatWallpaper ?? null}
+          defaultWallpaper={profile.chatWallpaper ?? DEFAULT_WALLPAPER_ID}
+          onClose={() => setWallpaperModalOpen(false)}
+          onApplyForThread={(wallpaperId) =>
+            handleSetThreadWallpaper(activeConversation.id, wallpaperId)
+          }
+          onApplyForAll={(wallpaperId) => handleSetDefaultWallpaper(wallpaperId)}
+        />
+      )}
+
+      {isAppLocked && profile && (
+        <AppLockScreen
+          user={profile}
+          onUnlock={() => setIsAppLocked(false)}
+          onSignOut={handleSignOut}
+        />
+      )}
+
+      {/* Lightweight Action Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
