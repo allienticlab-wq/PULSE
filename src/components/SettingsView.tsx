@@ -6,6 +6,8 @@ import {
   Check,
   CloudUpload,
   Download,
+  FileJson,
+  FileText,
   Globe,
   KeyRound,
   Laptop,
@@ -31,7 +33,8 @@ import type {
   PulseLocale,
   UserProfile,
 } from '../shared/types.ts';
-import type { ThemeMode } from '../lib/theme.ts';
+import type { AccentThemeId, ThemeMode } from '../lib/theme.ts';
+import type { TranscriptExportFormat } from '../lib/transcriptExport.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { PULSE_LOCALES, t } from '../lib/i18n.ts';
 import { formatConversationDate } from '../lib/offlineQueue.ts';
@@ -40,18 +43,30 @@ import { DEFAULT_WALLPAPER_ID, getWallpaperById } from '../lib/wallpapers.ts';
 import { Avatar } from './Avatar.tsx';
 import { PRESET_AVATARS } from './AuthGate.tsx';
 import { WallpaperGallery } from './WallpaperPicker.tsx';
-import { PWAInstallButton } from './PWAInstallButton.tsx';
+import { AccentThemeGallery } from './AccentThemePicker.tsx';
 
-type SettingsSection = 'profile' | 'appearance' | 'security' | 'devices' | 'privacy' | 'starred';
+export type SettingsSection =
+  | 'profile'
+  | 'chats'
+  | 'appearance'
+  | 'security'
+  | 'devices'
+  | 'privacy'
+  | 'starred';
 
 interface SettingsViewProps {
   user: UserProfile;
   theme: ThemeMode;
+  accentTheme: AccentThemeId;
+  initialSection?: SettingsSection;
   appConfig?: PublicAppConfigDTO | null;
   localFingerprint?: string;
   conversations?: ConversationSummaryDTO[];
+  activeConversationId?: number | null;
   messagesByConv?: Record<number, MessageDTO[]>;
   onToggleTheme: () => void;
+  onSelectAccentTheme: (accentId: AccentThemeId) => void;
+  onExportTranscript?: (conversationId: number, format: TranscriptExportFormat) => Promise<void>;
   onProfileUpdated: (user: UserProfile) => void;
   onSignOut: () => void;
   onOpenConversation: (conversationId: number) => void;
@@ -63,11 +78,16 @@ interface SettingsViewProps {
 export function SettingsView({
   user,
   theme,
-  appConfig,
+  accentTheme,
+  initialSection = 'profile',
+  appConfig: _appConfig,
   localFingerprint,
   conversations = [],
+  activeConversationId = null,
   messagesByConv = {},
   onToggleTheme,
+  onSelectAccentTheme,
+  onExportTranscript,
   onProfileUpdated,
   onSignOut,
   onOpenConversation,
@@ -75,7 +95,34 @@ export function SettingsView({
   onUnblockContact,
   onShowToast,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSection>('profile');
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
+
+  // Chat transcript export state
+  const [exportConvId, setExportConvId] = useState<number | ''>(() => {
+    if (activeConversationId && conversations.some((c) => c.id === activeConversationId)) {
+      return activeConversationId;
+    }
+    return conversations[0]?.id ?? '';
+  });
+  const [exportBusyKey, setExportBusyKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (conversations.length === 0) {
+      setExportConvId('');
+      return;
+    }
+    if (exportConvId === '' || !conversations.some((c) => c.id === exportConvId)) {
+      const preferred =
+        activeConversationId && conversations.some((c) => c.id === activeConversationId)
+          ? activeConversationId
+          : conversations[0].id;
+      setExportConvId(preferred);
+    }
+  }, [conversations, activeConversationId, exportConvId]);
 
   // Profile state
   const [displayName, setDisplayName] = useState(user.displayName);
@@ -551,6 +598,17 @@ export function SettingsView({
     }
   }
 
+  async function handleExportChatTranscript(conversationId: number, format: TranscriptExportFormat) {
+    if (!onExportTranscript || exportBusyKey) return;
+    const key = `${conversationId}:${format}`;
+    setExportBusyKey(key);
+    try {
+      await onExportTranscript(conversationId, format);
+    } finally {
+      setExportBusyKey(null);
+    }
+  }
+
   async function handleUnblockInSettings(targetUserId: number) {
     if (onUnblockContact) {
       await onUnblockContact(targetUserId);
@@ -598,6 +656,7 @@ export function SettingsView({
           {(
             [
               { id: 'profile', label: 'Profile' },
+              { id: 'chats', label: 'Chats' },
               { id: 'appearance', label: 'Appearance' },
               { id: 'security', label: 'Security & Backup' },
               { id: 'devices', label: 'Linked devices' },
@@ -622,6 +681,214 @@ export function SettingsView({
 
         {/* Content Surface */}
         <div className="mt-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
+          {section === 'chats' && (
+            <div className="space-y-8 max-w-2xl">
+              {/* 1. Conversation Transcript Export */}
+              <div className="space-y-4">
+                <div>
+                  <h3 className="font-display font-semibold text-base text-[#0F172A] dark:text-[#F8FAFC]">
+                    Export conversation transcript
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                    Download the complete decrypted history of any chat as a structured JSON file or
+                    a readable plain-text transcript.
+                  </p>
+                </div>
+
+                {conversations.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 py-2">
+                    Start a conversation first to export its transcript.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+                      <div className="flex-1 min-w-0">
+                        <label
+                          htmlFor="export-conversation-select"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                        >
+                          Select conversation
+                        </label>
+                        <select
+                          id="export-conversation-select"
+                          value={exportConvId}
+                          onChange={(e) => setExportConvId(Number(e.target.value))}
+                          className="w-full min-h-[42px] px-3.5 rounded-xl bg-slate-50 dark:bg-[#090E1A] border border-slate-200 dark:border-slate-800 text-sm text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:border-indigo-500 cursor-pointer"
+                        >
+                          {conversations.map((conv) => (
+                            <option key={conv.id} value={conv.id}>
+                              {conv.title}
+                              {conv.type === 'group'
+                                ? ` · Group (${conv.memberCount})`
+                                : conv.type === 'self'
+                                  ? ' · Saved Notes'
+                                  : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={
+                            !onExportTranscript ||
+                            exportConvId === '' ||
+                            exportBusyKey !== null
+                          }
+                          onClick={() =>
+                            typeof exportConvId === 'number' &&
+                            handleExportChatTranscript(exportConvId, 'json')
+                          }
+                          className="min-h-[42px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                        >
+                          <FileJson className="w-4 h-4 shrink-0" />
+                          <span>
+                            {exportBusyKey === `${exportConvId}:json` ? 'Exporting…' : 'Export JSON'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            !onExportTranscript ||
+                            exportConvId === '' ||
+                            exportBusyKey !== null
+                          }
+                          onClick={() =>
+                            typeof exportConvId === 'number' &&
+                            handleExportChatTranscript(exportConvId, 'txt')
+                          }
+                          className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090E1A] hover:border-indigo-500 dark:hover:border-indigo-400 text-[#0F172A] dark:text-[#F8FAFC] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                        >
+                          <FileText className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                          <span>
+                            {exportBusyKey === `${exportConvId}:txt` ? 'Exporting…' : 'Export TXT'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Direct Quick-Export Conversation Roster */}
+                    <div className="pt-2 divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
+                      {conversations.map((conv) => {
+                        const jsonBusy = exportBusyKey === `${conv.id}:json`;
+                        const txtBusy = exportBusyKey === `${conv.id}:txt`;
+                        return (
+                          <div
+                            key={conv.id}
+                            className="py-3 flex items-center justify-between gap-3"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <Avatar
+                                name={conv.title}
+                                src={conv.avatarUrl}
+                                size="sm"
+                                isSelfNotes={conv.type === 'self'}
+                                isGroup={conv.type === 'group'}
+                              />
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                                  {conv.title}
+                                </p>
+                                <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                                  {conv.type === 'group'
+                                    ? `${conv.memberCount} members`
+                                    : conv.type === 'self'
+                                      ? 'Saved Notes'
+                                      : 'Direct chat'}
+                                  {conv.lastMessageAt
+                                    ? ` · Updated ${formatConversationDate(conv.lastMessageAt)}`
+                                    : ''}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={!onExportTranscript || exportBusyKey !== null}
+                                onClick={() => handleExportChatTranscript(conv.id, 'json')}
+                                aria-label={`Export ${conv.title} as JSON`}
+                                className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-500 dark:hover:border-indigo-400 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                              >
+                                <FileJson className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                                <span>{jsonBusy ? '…' : 'JSON'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!onExportTranscript || exportBusyKey !== null}
+                                onClick={() => handleExportChatTranscript(conv.id, 'txt')}
+                                aria-label={`Export ${conv.title} as plain text`}
+                                className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-500 dark:hover:border-indigo-400 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                                <span>{txtBusy ? '…' : 'TXT'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* 2. Core Chat Preferences */}
+              <div className="pt-6 border-t border-slate-100 dark:border-slate-800 space-y-4">
+                <h3 className="font-display font-semibold text-base text-[#0F172A] dark:text-[#F8FAFC]">
+                  Chat preferences
+                </h3>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  <div className="py-3.5 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                        Read receipts
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Let contacts know when you have read incoming direct messages.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={showReadReceipts}
+                      disabled={savingPrivacy}
+                      onClick={() => handleTogglePrivacy('showReadReceipts', !showReadReceipts)}
+                      className={`w-12 h-7 rounded-full p-1 transition-colors cursor-pointer shrink-0 ${
+                        showReadReceipts
+                          ? 'bg-indigo-600 dark:bg-indigo-500'
+                          : 'bg-slate-300 dark:bg-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`block w-5 h-5 rounded-full bg-white transition-transform ${
+                          showReadReceipts ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <div className="py-3.5 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                        Theme, accent color &amp; wallpaper
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Default wallpaper: {getWallpaperById(defaultWallpaper).name}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSection('appearance')}
+                      className="min-h-[36px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Customize
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
           {section === 'appearance' && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-slate-100 dark:border-slate-800">
@@ -630,7 +897,7 @@ export function SettingsView({
                     Theme mode
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Wallpapers automatically adapt contrast between Nordic Ink light and dark modes.
+                    Accent palettes and wallpapers automatically adapt contrast between light and dark modes.
                   </p>
                 </div>
                 <button
@@ -641,6 +908,13 @@ export function SettingsView({
                   {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
                   <span>{theme === 'dark' ? 'Dark mode · Switch to light' : 'Light mode · Switch to dark'}</span>
                 </button>
+              </div>
+
+              <div className="pb-6 border-b border-slate-100 dark:border-slate-800">
+                <AccentThemeGallery
+                  selectedId={accentTheme}
+                  onSelect={onSelectAccentTheme}
+                />
               </div>
 
               <div className="space-y-3">
@@ -825,13 +1099,6 @@ export function SettingsView({
                   </div>
                 </div>
               )}
-              <div className="pt-6 border-t border-slate-100 dark:border-slate-800">
-                <PWAInstallButton
-                  variant="card"
-                  androidDownloadUrl={appConfig?.androidDownloadUrl}
-                  androidMinVersion={appConfig?.androidMinVersion}
-                />
-              </div>
             </form>
           )}
 
@@ -1142,6 +1409,18 @@ export function SettingsView({
                 ) : (
                   <p className="text-xs text-slate-400">No encrypted backup saved yet.</p>
                 )}
+
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Need a readable copy of an individual conversation?{' '}
+                  <button
+                    type="button"
+                    onClick={() => setSection('chats')}
+                    className="text-indigo-600 dark:text-indigo-400 font-medium hover:underline cursor-pointer"
+                  >
+                    Export JSON or text transcript in Chats
+                  </button>
+                  .
+                </p>
               </div>
 
               {/* 4. Blocked Contacts */}

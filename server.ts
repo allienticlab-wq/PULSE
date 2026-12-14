@@ -111,6 +111,7 @@ import {
 } from './src/db/phase2Queries.ts';
 import {
   declineCall,
+  expireStaleCalls,
   getCallByIdForUser,
   handleUserDisconnectFromCalls,
   isCallParticipantAuthorized,
@@ -511,7 +512,7 @@ function buildIceServersConfig(): IceServerConfigDTO[] {
     return servers;
   }
 
-  // 2. Fallback open-source OpenRelay (metered.ca public coturn) split by transport for fast ICE gathering
+  // 2. Fallback open-source OpenRelay (metered.ca public coturn) across UDP, TCP, and TLS 443
   servers.push(
     {
       urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443'],
@@ -519,13 +520,47 @@ function buildIceServersConfig(): IceServerConfigDTO[] {
       credential: 'openrelayproject',
     },
     {
-      urls: ['turn:openrelay.metered.ca:443?transport=tcp'],
+      urls: [
+        'turn:openrelay.metered.ca:80?transport=tcp',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+        'turns:openrelay.metered.ca:443?transport=tcp',
+      ],
       username: 'openrelayproject',
       credential: 'openrelayproject',
     },
   );
 
   return servers;
+}
+
+let cachedMeteredIce: { servers: IceServerConfigDTO[]; expiresAt: number } | null = null;
+
+async function resolveIceServersConfig(): Promise<IceServerConfigDTO[]> {
+  const base = buildIceServersConfig();
+  const meteredDomain = process.env['METERED_DOMAIN']?.trim();
+  const meteredApiKey = process.env['METERED_API_KEY']?.trim();
+  if (!meteredDomain || !meteredApiKey) {
+    return base;
+  }
+  const now = Date.now();
+  if (cachedMeteredIce && now < cachedMeteredIce.expiresAt) {
+    return cachedMeteredIce.servers;
+  }
+  try {
+    const url = `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`;
+    const response = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    if (response.ok) {
+      const data = (await response.json()) as IceServerConfigDTO[];
+      if (Array.isArray(data) && data.length > 0) {
+        const merged = [base[0], ...data];
+        cachedMeteredIce = { servers: merged, expiresAt: now + 5 * 60 * 1000 };
+        return merged;
+      }
+    }
+  } catch {
+    // Fall back to base ICE servers if Metered API is temporarily unreachable
+  }
+  return base;
 }
 
 function formatCallDurationNotice(sec: number): string {
@@ -536,6 +571,8 @@ function formatCallDurationNotice(sec: number): string {
 
 // Track connected sockets per PostgreSQL userId for real-time presence
 const onlineSockets = new Map<number, Set<string>>();
+// Grace timer so brief mobile Wi-Fi/5G reconnects do not immediately end active calls
+const pendingDisconnectCallTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
 function getOnlineUserIds(): Set<number> {
   return new Set(onlineSockets.keys());
@@ -573,14 +610,57 @@ export function createPulseServer() {
     ),
   );
 
+  const isTrustedSocketRequest = (req: http.IncomingMessage): boolean => {
+    const originHeader = req.headers.origin;
+    if (!originHeader) return true;
+    if (allowedOrigins.includes(originHeader)) return true;
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const rawHostHeader = req.headers['x-forwarded-host'] ?? req.headers.host;
+      const requestHost = (
+        Array.isArray(rawHostHeader) ? rawHostHeader[0] : (rawHostHeader ?? '')
+      )
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      if (requestHost && originHost === requestHost) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
     path: '/socket.io',
+    pingInterval: 15000,
+    pingTimeout: 25000,
     cors: {
-      origin: allowedOrigins.length > 0 ? allowedOrigins : false,
+      origin: true,
       credentials: true,
     },
+    allowRequest: (req, callback) => {
+      if (isTrustedSocketRequest(req)) {
+        callback(null, true);
+      } else {
+        callback('Origin not allowed', false);
+      }
+    },
   });
+
+  function getActiveCallRoomIds(): Set<number> {
+    const active = new Set<number>();
+    for (const [roomName, sockets] of io.sockets.adapter.rooms.entries()) {
+      if (!roomName.startsWith('call:') || sockets.size === 0) continue;
+      const id = Number(roomName.slice(5));
+      if (Number.isInteger(id) && id > 0) {
+        active.add(id);
+      }
+    }
+    return active;
+  }
 
   // Helper to fetch authenticated PostgreSQL user from session middleware
   async function resolveCurrentUser(req: AuthRequest) {
@@ -618,36 +698,7 @@ export function createPulseServer() {
     }
   });
 
-  // ---- Android Digital Asset Links (Verified App Links & Trusted Web Activity) ----
-  app.get('/.well-known/assetlinks.json', (_req, res) => {
-    const rawPkg = (process.env['ANDROID_PACKAGE_NAME'] ?? 'in.xperiserv.pulse').trim();
-    const packageName = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(rawPkg)
-      ? rawPkg
-      : 'in.xperiserv.pulse';
-    const fingerprints = (process.env['ANDROID_SHA256_FINGERPRINTS'] ?? '')
-      .split(',')
-      .map((fp) => fp.trim().toUpperCase())
-      .filter((fp) => /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fp));
-
-    res.setHeader('Cache-Control', 'public, max-age=300');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.json(
-      fingerprints.length > 0
-        ? [
-            {
-              relation: ['delegate_permission/common.handle_all_urls'],
-              target: {
-                namespace: 'android_app',
-                package_name: packageName,
-                sha256_cert_fingerprints: fingerprints,
-              },
-            },
-          ]
-        : [],
-    );
-  });
-
-  // ---- Google Play Store Required Public Legal & Account Deletion Pages ----
+  // ---- Public Legal & Account Deletion Pages ----
   async function loadLegalContext() {
     try {
       const [{ smtp }, appConfig] = await Promise.all([
@@ -1797,8 +1848,9 @@ export function createPulseServer() {
     }
   }
 
-  app.get('/api/calls/ice-config', requireAuth, (_req, res) => {
-    res.json({ iceServers: buildIceServersConfig() });
+  app.get('/api/calls/ice-config', requireAuth, async (_req, res) => {
+    const iceServers = await resolveIceServersConfig();
+    res.json({ iceServers });
   });
 
   app.get('/api/calls/history', requireAuth, async (req: AuthRequest, res) => {
@@ -1815,6 +1867,7 @@ export function createPulseServer() {
   app.get('/api/calls/active', requireAuth, async (req: AuthRequest, res) => {
     try {
       const userRow = await resolveCurrentUser(req);
+      await expireStaleCalls({ activeRoomCallIds: getActiveCallRoomIds() });
       const activeCalls = await listActiveCallsForUser(userRow.id);
       res.json({ calls: activeCalls });
     } catch (error: unknown) {
@@ -1844,12 +1897,21 @@ export function createPulseServer() {
         conversationId: parsed.data.conversationId,
         initiatorId: userRow.id,
         kind: parsed.data.kind,
+        activeRoomCallIds: getActiveCallRoomIds(),
       });
+
+      const roomSockets = await io.in(`call:${result.call.id}`).fetchSockets();
+      const joinedRoomUserIds = new Set<number>();
+      for (const rs of roomSockets) {
+        const uid = (rs.data.user as { id?: number } | undefined)?.id;
+        if (typeof uid === 'number') joinedRoomUserIds.add(uid);
+      }
 
       for (const memberId of result.memberIds) {
         const personalized = await getCallByIdForUser(result.call.id, memberId);
         if (!personalized) continue;
-        if (!result.reused && memberId !== userRow.id) {
+        // Always ring recipients who are not already inside the live call room (even when reused)
+        if (memberId !== userRow.id && (!result.reused || !joinedRoomUserIds.has(memberId))) {
           io.to(`user:${memberId}`).emit('call:incoming', personalized);
         }
         io.to(`user:${memberId}`).emit('call:updated', personalized);
@@ -3001,45 +3063,61 @@ export function createPulseServer() {
     }
   });
 
-  io.on('connection', async (socket) => {
+  io.on('connection', (socket) => {
     const userRow = socket.data.user as { id: number; role: string; showLastSeen: boolean };
     const userId = userRow.id;
 
-    // Register socket in presence map
+    // Cancel any pending disconnect call-cleanup grace timer on fast mobile/network reconnect
+    const pendingCleanup = pendingDisconnectCallTimers.get(userId);
+    if (pendingCleanup) {
+      clearTimeout(pendingCleanup);
+      pendingDisconnectCallTimers.delete(userId);
+    }
+
+    // Register socket in presence map synchronously
     const existingSet = onlineSockets.get(userId) ?? new Set<string>();
     const wasOffline = existingSet.size === 0;
     existingSet.add(socket.id);
     onlineSockets.set(userId, existingSet);
 
-    // Join personal room, admin room (strictly role-checked), and all member conversation rooms
-    await socket.join(`user:${userId}`);
+    // Join personal & admin rooms immediately so incoming calls and call:signal arrive with zero race
+    void socket.join(`user:${userId}`);
     if (userRow.role === 'admin') {
-      await socket.join('admins');
-    }
-    const convIds = await getUserConversationIds(userId);
-    for (const convId of convIds) {
-      await socket.join(`conv:${convId}`);
+      void socket.join('admins');
     }
 
-    // Mark undelivered messages as delivered upon reconnect
-    const deliveredGroups = await markPendingMessagesDeliveredForUser(userId);
-    for (const group of deliveredGroups) {
-      io.to(`conv:${group.conversationId}`).emit('message:delivered', {
-        conversationId: group.conversationId,
-        messageIds: group.messageIds,
-        userId,
-      });
-    }
+    // IMPORTANT: Run async DB conversation sync in the background AFTER all socket.on listeners
+    // are registered below, so events emitted immediately on connect (like call:join_room) are NEVER dropped.
+    void (async () => {
+      try {
+        const convIds = await getUserConversationIds(userId);
+        for (const convId of convIds) {
+          await socket.join(`conv:${convId}`);
+        }
 
-    if (wasOffline && userRow.showLastSeen) {
-      for (const convId of convIds) {
-        socket.to(`conv:${convId}`).emit('presence:update', {
-          userId,
-          online: true,
-          lastSeenAt: new Date().toISOString(),
-        });
+        // Mark undelivered messages as delivered upon reconnect
+        const deliveredGroups = await markPendingMessagesDeliveredForUser(userId);
+        for (const group of deliveredGroups) {
+          io.to(`conv:${group.conversationId}`).emit('message:delivered', {
+            conversationId: group.conversationId,
+            messageIds: group.messageIds,
+            userId,
+          });
+        }
+
+        if (wasOffline && userRow.showLastSeen) {
+          for (const convId of convIds) {
+            socket.to(`conv:${convId}`).emit('presence:update', {
+              userId,
+              online: true,
+              lastSeenAt: new Date().toISOString(),
+            });
+          }
+        }
+      } catch (err) {
+        console.error('Background socket room sync failed:', err);
       }
-    }
+    })();
 
     socket.on('conversation:join', async (payload: { conversationId?: number }) => {
       const conversationId = Number(payload?.conversationId);
@@ -3145,82 +3223,109 @@ export function createPulseServer() {
     // ---- Phase 3: WebRTC Call Signaling ----
     socket.on(
       'call:join_room',
-      async (payload: {
-        callId?: number;
-        muted?: boolean;
-        videoEnabled?: boolean;
-        screenSharing?: boolean;
-      }) => {
-        const callId = Number(payload?.callId);
-        if (!Number.isInteger(callId) || callId <= 0) return;
-        const { authorized } = await isCallParticipantAuthorized(callId, userId);
-        if (!authorized) return;
-
-        const roomName = `call:${callId}`;
-        const mediaState = {
-          callId,
-          muted: Boolean(payload?.muted),
-          videoEnabled: Boolean(payload?.videoEnabled),
-          screenSharing: Boolean(payload?.screenSharing),
-        };
-        socket.data.activeCall = mediaState;
-
-        // Gather existing peers already in this call room before joining
-        const existingSockets = await io.in(roomName).fetchSockets();
-        const existingPeersMap = new Map<
-          number,
-          {
+      async (
+        payload: {
+          callId?: number;
+          muted?: boolean;
+          videoEnabled?: boolean;
+          screenSharing?: boolean;
+        },
+        ack?: (response: {
+          ok: boolean;
+          peers?: Array<{
             userId: number;
             displayName: string;
             avatarUrl: string | null;
             muted: boolean;
             videoEnabled: boolean;
             screenSharing: boolean;
+          }>;
+          error?: string;
+        }) => void,
+      ) => {
+        try {
+          const callId = Number(payload?.callId);
+          if (!Number.isInteger(callId) || callId <= 0) {
+            ack?.({ ok: false, error: 'Invalid call ID.' });
+            return;
           }
-        >();
+          const { authorized } = await isCallParticipantAuthorized(callId, userId);
+          if (!authorized) {
+            ack?.({ ok: false, error: 'Forbidden' });
+            return;
+          }
 
-        for (const remoteSocket of existingSockets) {
-          const remoteUser = remoteSocket.data.user as
-            | { id: number; displayName?: string; avatarUrl?: string | null }
-            | undefined;
-          if (!remoteUser || remoteUser.id === userId) continue;
-          const remoteState = remoteSocket.data.activeCall as
-            | { muted?: boolean; videoEnabled?: boolean; screenSharing?: boolean }
-            | undefined;
-          existingPeersMap.set(remoteUser.id, {
-            userId: remoteUser.id,
-            displayName: remoteUser.displayName ?? 'Pulse User',
-            avatarUrl: remoteUser.avatarUrl ?? null,
-            muted: Boolean(remoteState?.muted),
-            videoEnabled: Boolean(remoteState?.videoEnabled),
-            screenSharing: Boolean(remoteState?.screenSharing),
-          });
-        }
-
-        await socket.join(roomName);
-
-        // Send existing room roster directly to the joining peer so neither side misses a handshake
-        if (existingPeersMap.size > 0) {
-          socket.emit('call:room_peers', {
+          const roomName = `call:${callId}`;
+          const mediaState = {
             callId,
-            peers: Array.from(existingPeersMap.values()),
-          });
-        }
+            muted: Boolean(payload?.muted),
+            videoEnabled: Boolean(payload?.videoEnabled),
+            screenSharing: Boolean(payload?.screenSharing),
+          };
+          socket.data.activeCall = mediaState;
 
-        const fullUser = socket.data.user as {
-          id: number;
-          displayName?: string;
-          avatarUrl?: string | null;
-        };
-        socket.to(roomName).emit('call:peer_ready', {
-          callId,
-          userId,
-          displayName: fullUser.displayName ?? 'Pulse User',
-          avatarUrl: fullUser.avatarUrl ?? null,
-          muted: mediaState.muted,
-          videoEnabled: mediaState.videoEnabled,
-          screenSharing: mediaState.screenSharing,
-        });
+          // Gather existing peers already in this call room before joining
+          const existingSockets = await io.in(roomName).fetchSockets();
+          const existingPeersMap = new Map<
+            number,
+            {
+              userId: number;
+              displayName: string;
+              avatarUrl: string | null;
+              muted: boolean;
+              videoEnabled: boolean;
+              screenSharing: boolean;
+            }
+          >();
+
+          for (const remoteSocket of existingSockets) {
+            const remoteUser = remoteSocket.data.user as
+              | { id: number; displayName?: string; avatarUrl?: string | null }
+              | undefined;
+            if (!remoteUser || remoteUser.id === userId) continue;
+            const remoteState = remoteSocket.data.activeCall as
+              | { muted?: boolean; videoEnabled?: boolean; screenSharing?: boolean }
+              | undefined;
+            existingPeersMap.set(remoteUser.id, {
+              userId: remoteUser.id,
+              displayName: remoteUser.displayName ?? 'Pulse User',
+              avatarUrl: remoteUser.avatarUrl ?? null,
+              muted: Boolean(remoteState?.muted),
+              videoEnabled: Boolean(remoteState?.videoEnabled),
+              screenSharing: Boolean(remoteState?.screenSharing),
+            });
+          }
+
+          await socket.join(roomName);
+          const peersList = Array.from(existingPeersMap.values());
+
+          // Return roster immediately via ack AND emit call:room_peers for compatibility
+          ack?.({ ok: true, peers: peersList });
+          if (peersList.length > 0) {
+            socket.emit('call:room_peers', {
+              callId,
+              peers: peersList,
+            });
+          }
+
+          const fullUser = socket.data.user as {
+            id: number;
+            displayName?: string;
+            avatarUrl?: string | null;
+          };
+          socket.to(roomName).emit('call:peer_ready', {
+            callId,
+            userId,
+            displayName: fullUser.displayName ?? 'Pulse User',
+            avatarUrl: fullUser.avatarUrl ?? null,
+            muted: mediaState.muted,
+            videoEnabled: mediaState.videoEnabled,
+            screenSharing: mediaState.screenSharing,
+          });
+        } catch (err) {
+          console.error('call:join_room failed:', err);
+          ack?.({ ok: false, error: 'Could not join call room.' });
+        }
       },
     );
 
@@ -3422,23 +3527,35 @@ export function createPulseServer() {
               lastSeenAt: lastSeen.toISOString(),
             });
           }
-          // Clean up any active calls the disconnected user was participating in
-          const callCleanups = await handleUserDisconnectFromCalls(userId);
-          for (const item of callCleanups) {
-            io.to(`call:${item.call.id}`).emit('call:peer_left', {
-              callId: item.call.id,
-              userId,
-            });
-            for (const memberId of item.memberIds) {
-              const personalized = await getCallByIdForUser(item.call.id, memberId);
-              if (personalized) {
-                io.to(`user:${memberId}`).emit(
-                  item.ended ? 'call:ended' : 'call:updated',
-                  personalized,
-                );
+
+          // Give the client a 12-second grace window to reconnect (e.g. Wi-Fi -> 5G switch)
+          // before removing them from active calls.
+          const existingTimer = pendingDisconnectCallTimers.get(userId);
+          if (existingTimer) clearTimeout(existingTimer);
+          const timer = setTimeout(() => {
+            pendingDisconnectCallTimers.delete(userId);
+            if ((onlineSockets.get(userId)?.size ?? 0) > 0) return;
+            void (async () => {
+              const callCleanups = await handleUserDisconnectFromCalls(userId);
+              for (const item of callCleanups) {
+                io.to(`call:${item.call.id}`).emit('call:peer_left', {
+                  callId: item.call.id,
+                  userId,
+                });
+                for (const memberId of item.memberIds) {
+                  const personalized = await getCallByIdForUser(item.call.id, memberId);
+                  if (personalized) {
+                    io.to(`user:${memberId}`).emit(
+                      item.ended ? 'call:ended' : 'call:updated',
+                      personalized,
+                    );
+                  }
+                }
               }
-            }
-          }
+            })();
+          }, 12_000);
+          timer.unref?.();
+          pendingDisconnectCallTimers.set(userId, timer);
         }
       }
     });
@@ -3491,11 +3608,15 @@ async function startServer() {
     });
   }
 
+  // Clear any orphaned ringing/active calls left behind before this server boot
+  expireStaleCalls({ forceExpireAll: true }).catch(() => {});
+
   // Periodic cleanup of expired 24-hour status stories, disappearing messages, OTPs & sessions
   const cleanupTimer = setInterval(() => {
     purgeExpiredStatusStories().catch(() => {});
     purgeExpiredMessages().catch(() => {});
     purgeExpiredOtpAndSessions().catch(() => {});
+    expireStaleCalls().catch(() => {});
   }, 15 * 60 * 1000);
   cleanupTimer.unref();
 

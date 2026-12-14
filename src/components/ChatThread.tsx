@@ -45,15 +45,18 @@ import {
 } from '../lib/offlineQueue.ts';
 import {
   compressImageIfNeeded,
-  formatDurationMs,
   formatFileSize,
   uploadMediaResumable,
 } from '../lib/mediaUpload.ts';
+import type { RecordedVoiceNote } from '../lib/voiceRecorder.ts';
 import type { StickerGifItem } from '../lib/stickers.ts';
 import { formatDisappearingTtl } from '../lib/e2ee.ts';
+import { getAccentThemeById, type AccentThemeId } from '../lib/theme.ts';
 import { DEFAULT_WALLPAPER_ID, resolveThreadWallpaper } from '../lib/wallpapers.ts';
 import { Avatar } from './Avatar.tsx';
 import { MessageBubble, QUICK_REACTIONS } from './MessageBubble.tsx';
+import { ChatHeaderAccentPopover } from './AccentThemePicker.tsx';
+import { VoiceRecorderWidget } from './VoiceRecorderWidget.tsx';
 import {
   AttachmentMenu,
   ContactShareModal,
@@ -110,6 +113,9 @@ interface ChatThreadProps {
   isE2eeActive?: boolean;
   onOpenSafetyNumber?: () => void;
   onOpenWallpaperPicker?: () => void;
+  accentTheme: AccentThemeId;
+  onSelectAccentTheme: (accentId: AccentThemeId) => void;
+  onOpenAppearanceSettings?: () => void;
   onUnblockContact?: (userId: number) => void;
   onReportMessage?: (msg: MessageDTO) => void;
 }
@@ -240,6 +246,9 @@ export function ChatThread({
   isE2eeActive,
   onOpenSafetyNumber,
   onOpenWallpaperPicker,
+  accentTheme,
+  onSelectAccentTheme,
+  onOpenAppearanceSettings,
   onUnblockContact,
   onReportMessage,
 }: ChatThreadProps) {
@@ -257,6 +266,7 @@ export function ChatThread({
   const [threadSearchQuery, setThreadSearchQuery] = useState('');
   const [activePinIndex, setActivePinIndex] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [accentMenuOpen, setAccentMenuOpen] = useState(false);
   const [mobileActionMessage, setMobileActionMessage] = useState<MessageDTO | null>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
 
@@ -274,15 +284,8 @@ export function ChatThread({
   } | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
 
-  // Voice Note recording state
-  const [recording, setRecording] = useState(false);
-  const [recordingMs, setRecordingMs] = useState(0);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const recordStartRef = useRef<number>(0);
-  const recordTimerRef = useRef<number | null>(null);
-  const discardRecordingRef = useRef<boolean>(false);
+  // Voice Note recorder widget visibility
+  const [voiceRecorderOpen, setVoiceRecorderOpen] = useState(false);
 
   // @mention autocomplete
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -299,22 +302,14 @@ export function ChatThread({
   const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   const isGroup = conversation.type === 'group';
+  const activeAccentPreset = getAccentThemeById(accentTheme);
   const activeWallpaper = resolveThreadWallpaper(
     conversation.chatWallpaper,
     currentUser.chatWallpaper,
   );
   const hasCustomWallpaper = activeWallpaper.id !== DEFAULT_WALLPAPER_ID;
 
-  function stopVoiceStreams() {
-    if (recordTimerRef.current) {
-      window.clearInterval(recordTimerRef.current);
-      recordTimerRef.current = null;
-    }
-    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
-    mediaStreamRef.current = null;
-  }
-
-  // Cleanup recorder & pending timers on unmount
+  // Cleanup pending timers on unmount
   useEffect(() => {
     return () => {
       if (draftDebounceRef.current) {
@@ -324,11 +319,6 @@ export function ChatThread({
       if (resizeRafRef.current) {
         window.cancelAnimationFrame(resizeRafRef.current);
       }
-      discardRecordingRef.current = true;
-      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-        recorderRef.current.stop();
-      }
-      stopVoiceStreams();
     };
   }, []);
 
@@ -349,7 +339,9 @@ export function ChatThread({
       setActivePinIndex(0);
       setAttachMenuOpen(false);
       setStickerPickerOpen(false);
+      setVoiceRecorderOpen(false);
       setMobileMenuOpen(false);
+      setAccentMenuOpen(false);
       setMobileActionMessage(null);
       setComposerError(null);
       setShowScrollDown(false);
@@ -591,100 +583,45 @@ export function ChatThread({
     }
   }
 
-  async function startVoiceRecording() {
+  function openVoiceRecorder() {
     setComposerError(null);
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setComposerError('Voice recording is not supported in this browser.');
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-
-      const preferredTypes = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4',
-        'audio/ogg;codecs=opus',
-      ];
-      const chosenMime = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) ?? '';
-      const recorder = chosenMime
-        ? new MediaRecorder(stream, { mimeType: chosenMime })
-        : new MediaRecorder(stream);
-
-      audioChunksRef.current = [];
-      discardRecordingRef.current = false;
-      recordStartRef.current = Date.now();
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) {
-          audioChunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = async () => {
-        const durationMs = Math.max(500, Date.now() - recordStartRef.current);
-        const chunks = [...audioChunksRef.current];
-        const finalMime = (recorder.mimeType || chosenMime || 'audio/webm').split(';')[0];
-        stopVoiceStreams();
-        setRecording(false);
-        setRecordingMs(0);
-
-        if (discardRecordingRef.current || chunks.length === 0) return;
-
-        const blob = new Blob(chunks, { type: finalMime });
-        const ext = finalMime.includes('mp4') ? 'm4a' : finalMime.includes('ogg') ? 'ogg' : 'webm';
-        const fileName = `voice-note-${Date.now()}.${ext}`;
-
-        try {
-          setUploadState({ fileName: 'Voice note', percent: 10 });
-          const attachment = await uploadMediaResumable({
-            blob,
-            fileName,
-            mimeType: finalMime,
-            durationMs,
-            onProgress: (percent) => {
-              setUploadState((prev) => (prev ? { ...prev, percent } : null));
-            },
-          });
-          onSendRichMessage({
-            type: 'audio',
-            body: '',
-            replyTo: replyTarget,
-            uploadId: attachment.uploadId,
-            attachment,
-          });
-          setReplyTarget(null);
-        } catch (err) {
-          setComposerError(
-            err instanceof Error ? err.message : 'Could not send voice note. Please retry.',
-          );
-        } finally {
-          setUploadState(null);
-        }
-      };
-
-      recorderRef.current = recorder;
-      recorder.start();
-      setRecording(true);
-      setRecordingMs(0);
-      recordTimerRef.current = window.setInterval(() => {
-        setRecordingMs(Date.now() - recordStartRef.current);
-      }, 200);
-    } catch {
-      setComposerError('Microphone permission was denied. Allow mic access to send voice notes.');
-    }
+    setAttachMenuOpen(false);
+    setStickerPickerOpen(false);
+    setVoiceRecorderOpen(true);
   }
 
-  function finishVoiceRecording(discard: boolean) {
-    discardRecordingRef.current = discard;
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
-    } else {
-      stopVoiceStreams();
-      setRecording(false);
-      setRecordingMs(0);
+  async function handleSendVoiceNote(note: RecordedVoiceNote) {
+    setComposerError(null);
+    try {
+      setUploadState({ fileName: 'Voice message', percent: 10 });
+      const attachment = await uploadMediaResumable({
+        blob: note.blob,
+        fileName: note.fileName,
+        mimeType: note.mimeType,
+        durationMs: note.durationMs,
+        onProgress: (percent) => {
+          setUploadState((prev) => (prev ? { ...prev, percent } : null));
+        },
+      });
+      onSendRichMessage({
+        type: 'audio',
+        body: '',
+        replyTo: replyTarget,
+        uploadId: attachment.uploadId,
+        attachment,
+        metadata: {
+          waveform: note.waveform,
+        },
+      });
+      setReplyTarget(null);
+      setVoiceRecorderOpen(false);
+    } catch (err) {
+      setComposerError(
+        err instanceof Error ? err.message : 'Could not send voice message. Please retry.',
+      );
+      throw err;
+    } finally {
+      setUploadState(null);
     }
   }
 
@@ -787,6 +724,7 @@ export function ChatThread({
         setAttachMenuOpen(false);
         setStickerPickerOpen(false);
         setMobileMenuOpen(false);
+        setAccentMenuOpen(false);
       }
     }
   }
@@ -971,10 +909,31 @@ export function ChatThread({
           )}
 
           {/* Desktop inline secondary actions */}
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setAccentMenuOpen((v) => !v);
+            }}
+            className={`hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl items-center justify-center transition-colors cursor-pointer ${
+              accentMenuOpen
+                ? 'bg-indigo-50 dark:bg-indigo-500/20'
+                : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+            aria-label={`Accent color theme (${activeAccentPreset.name})`}
+            aria-expanded={accentMenuOpen}
+            aria-haspopup="dialog"
+            title={`Accent theme · ${activeAccentPreset.name}`}
+          >
+            <span className="w-4 h-4 rounded-full bg-indigo-600 dark:bg-indigo-400 ring-2 ring-indigo-600/20 dark:ring-indigo-400/25" />
+          </button>
           {onOpenWallpaperPicker && (
             <button
               type="button"
-              onClick={onOpenWallpaperPicker}
+              onClick={() => {
+                setAccentMenuOpen(false);
+                onOpenWallpaperPicker();
+              }}
               className={`hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl items-center justify-center transition-colors cursor-pointer ${
                 hasCustomWallpaper
                   ? 'text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15'
@@ -989,6 +948,7 @@ export function ChatThread({
           <button
             type="button"
             onClick={() => {
+              setAccentMenuOpen(false);
               setThreadSearchOpen((v) => !v);
               if (threadSearchOpen) setThreadSearchQuery('');
             }}
@@ -1004,7 +964,10 @@ export function ChatThread({
           </button>
           <button
             type="button"
-            onClick={onToggleInfoDrawer}
+            onClick={() => {
+              setAccentMenuOpen(false);
+              onToggleInfoDrawer();
+            }}
             className={`hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl items-center justify-center transition-colors cursor-pointer ${
               infoDrawerOpen
                 ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
@@ -1019,7 +982,10 @@ export function ChatThread({
           {/* Clean Mobile Overflow Menu (keeps contact name uncluttered on phones) */}
           <button
             type="button"
-            onClick={() => setMobileMenuOpen((v) => !v)}
+            onClick={() => {
+              setAccentMenuOpen(false);
+              setMobileMenuOpen((v) => !v);
+            }}
             className="sm:hidden min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition-transform cursor-pointer"
             aria-label="More chat options"
           >
@@ -1045,6 +1011,22 @@ export function ChatThread({
                 >
                   <Search className="w-4 h-4 text-slate-400" />
                   <span>Search in chat</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setAccentMenuOpen(true);
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/80 flex items-center justify-between gap-3 cursor-pointer"
+                >
+                  <span className="flex items-center gap-3 min-w-0">
+                    <span className="w-4 h-4 rounded-full bg-indigo-600 dark:bg-indigo-400 ring-2 ring-indigo-600/20 dark:ring-indigo-400/25 shrink-0" />
+                    <span className="truncate">Accent theme</span>
+                  </span>
+                  <span className="text-xs text-slate-400 truncate max-w-[82px]">
+                    {activeAccentPreset.name}
+                  </span>
                 </button>
                 {onOpenWallpaperPicker && (
                   <button
@@ -1086,6 +1068,15 @@ export function ChatThread({
               </div>
             </>
           )}
+
+          {/* Live Accent Color Theme Popover (Desktop & Mobile) */}
+          <ChatHeaderAccentPopover
+            open={accentMenuOpen}
+            selectedId={accentTheme}
+            onSelect={onSelectAccentTheme}
+            onClose={() => setAccentMenuOpen(false)}
+            onOpenAppearanceSettings={onOpenAppearanceSettings}
+          />
         </div>
       </header>
 
@@ -1413,38 +1404,14 @@ export function ChatThread({
             <Ban className="w-4 h-4 shrink-0" />
             <span>You cannot send messages in this conversation.</span>
           </div>
-        ) : recording ? (
-          <div className="flex items-center justify-between gap-3 min-h-[44px] px-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30">
-            <div className="flex items-center gap-2.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
-              <span className="text-xs font-medium text-rose-700 dark:text-rose-300">
-                Recording voice note
-              </span>
-              <span className="font-mono text-xs tabular-nums text-rose-600 dark:text-rose-300">
-                {formatDurationMs(recordingMs)}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => finishVoiceRecording(true)}
-                className="min-h-[40px] px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
-                aria-label="Cancel voice recording"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Cancel</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => finishVoiceRecording(false)}
-                className="min-h-[40px] px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-transform"
-                aria-label="Send voice note"
-              >
-                <SendHorizontal className="w-3.5 h-3.5" />
-                <span>Send</span>
-              </button>
-            </div>
-          </div>
+        ) : voiceRecorderOpen ? (
+          <VoiceRecorderWidget
+            key={conversation.id}
+            onSend={handleSendVoiceNote}
+            onCancel={() => setVoiceRecorderOpen(false)}
+            uploading={Boolean(uploadState)}
+            uploadPercent={uploadState?.percent}
+          />
         ) : (
           <form onSubmit={handleSubmit} className="relative flex items-end gap-1.5 sm:gap-2">
             {!editingMessage && (
@@ -1489,6 +1456,7 @@ export function ChatThread({
                   onClose={() => setAttachMenuOpen(false)}
                   onPickPhotoVideo={() => photoVideoInputRef.current?.click()}
                   onPickDocument={() => docInputRef.current?.click()}
+                  onOpenVoiceRecorder={openVoiceRecorder}
                   onOpenPollModal={() => setPollModalOpen(true)}
                   onOpenLocationModal={() => setLocationModalOpen(true)}
                   onOpenContactModal={() => setContactModalOpen(true)}
@@ -1529,11 +1497,11 @@ export function ChatThread({
             {!editingMessage && !composerText.trim() ? (
               <button
                 type="button"
-                onClick={startVoiceRecording}
+                onClick={openVoiceRecorder}
                 disabled={Boolean(uploadState)}
                 className="min-h-[44px] min-w-[44px] rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-indigo-600 hover:text-white dark:hover:bg-indigo-500 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-all active:scale-95 shrink-0 cursor-pointer disabled:opacity-40"
-                aria-label="Record voice note"
-                title="Record voice note"
+                aria-label="Record voice message"
+                title="Record voice message"
               >
                 <Mic className="w-[18px] h-[18px] sm:w-4 sm:h-4" />
               </button>

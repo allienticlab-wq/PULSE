@@ -20,7 +20,15 @@ import {
   removeOfflineMessage,
   saveLocalDraft,
 } from './lib/offlineQueue.ts';
-import { applyTheme, getInitialTheme, type ThemeMode } from './lib/theme.ts';
+import {
+  applyAccentTheme,
+  applyTheme,
+  getAccentThemeById,
+  getInitialAccentTheme,
+  getInitialTheme,
+  type AccentThemeId,
+  type ThemeMode,
+} from './lib/theme.ts';
 import { t } from './lib/i18n.ts';
 import {
   decryptDirectMessage,
@@ -61,9 +69,14 @@ import {
   ReportContactModal,
   SafetyNumberModal,
 } from './components/SecurityOverlays.tsx';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton.tsx';
-import { detectClientPlatform } from './lib/usePWAInstall.ts';
+import { OfflineIndicator } from './components/PWAInstallButton.tsx';
 import { DEFAULT_WALLPAPER_ID, getWallpaperById } from './lib/wallpapers.ts';
+import {
+  buildConversationTranscript,
+  downloadTranscriptFile,
+  type TranscriptExportFormat,
+} from './lib/transcriptExport.ts';
+import type { SettingsSection } from './components/SettingsView.tsx';
 
 // Code-split secondary views and drawers for faster initial load on mobile & web
 const ContactDrawer = lazy(() =>
@@ -97,12 +110,14 @@ type NavTab = 'chats' | 'status' | 'calls' | 'settings' | 'admin';
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
+  const [accentTheme, setAccentTheme] = useState<AccentThemeId>(() => getInitialAccentTheme());
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [maintenanceNotice, setMaintenanceNotice] = useState<string>('');
   const [syncError, setSyncError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<NavTab>('chats');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('profile');
   const [wallpaperModalOpen, setWallpaperModalOpen] = useState(false);
   const [conversations, setConversations] = useState<ConversationSummaryDTO[]>([]);
   const [loadingConversations, setLoadingConversations] = useState(false);
@@ -166,7 +181,6 @@ export default function App() {
     message: string;
     warningCount: number;
   } | null>(null);
-  const clientPlatform = useRef(detectClientPlatform()).current;
 
   const activeConvIdRef = useRef<number | null>(null);
   activeConvIdRef.current = activeConvId;
@@ -176,6 +190,9 @@ export default function App() {
 
   const conversationsRef = useRef<ConversationSummaryDTO[]>([]);
   conversationsRef.current = conversations;
+
+  const messagesByConvRef = useRef<Record<number, MessageDTO[]>>({});
+  messagesByConvRef.current = messagesByConv;
 
   const localKeyPairRef = useRef<LocalIdentityKeyPair | null>(null);
   localKeyPairRef.current = localKeyPair;
@@ -208,6 +225,10 @@ export default function App() {
     applyTheme(theme);
   }, [theme]);
 
+  useEffect(() => {
+    applyAccentTheme(accentTheme);
+  }, [accentTheme]);
+
   // Sync root height with visualViewport so mobile virtual keyboards keep header & composer pinned cleanly
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -235,6 +256,19 @@ export default function App() {
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const handleSelectAccentTheme = useCallback(
+    (nextAccent: AccentThemeId) => {
+      setAccentTheme(nextAccent);
+      showToast(`Accent theme set to ${getAccentThemeById(nextAccent).name}.`);
+    },
+    [showToast],
+  );
+
+  const handleOpenAppearanceSettings = useCallback(() => {
+    setSettingsSection('appearance');
+    setActiveTab('settings');
   }, []);
 
   const fetchConversations = useCallback(async () => {
@@ -397,6 +431,62 @@ export default function App() {
       }
     },
     [decryptSingleMessage],
+  );
+
+  const handleExportConversationTranscript = useCallback(
+    async (conversationId: number, format: TranscriptExportFormat) => {
+      const currentUser = profileRef.current;
+      const conversation = conversationsRef.current.find((c) => c.id === conversationId);
+      if (!currentUser || !conversation) {
+        showToast('Conversation could not be found for export.');
+        return;
+      }
+
+      // Fetch full paginated history from the server and decrypt E2EE messages locally;
+      // fall back to in-memory decrypted history if offline.
+      const collectedById = new Map<number, MessageDTO>();
+      let fetchedAny = false;
+      try {
+        let beforeId: number | undefined;
+        const maxPages = 50;
+        for (let page = 0; page < maxPages; page += 1) {
+          const params = new URLSearchParams({ limit: '100' });
+          if (beforeId) params.set('beforeId', String(beforeId));
+          const res = await authFetch(
+            `/api/conversations/${conversationId}/messages?${params.toString()}`,
+          );
+          if (!res.ok) break;
+          const data = await res.json();
+          const rawBatch: MessageDTO[] = data.messages ?? [];
+          fetchedAny = true;
+          if (rawBatch.length === 0) break;
+
+          const decryptedBatch = await Promise.all(rawBatch.map((m) => decryptSingleMessage(m)));
+          for (const msg of decryptedBatch) {
+            if (msg.id > 0) collectedById.set(msg.id, msg);
+          }
+
+          if (rawBatch.length < 100) break;
+          const oldestId = rawBatch.reduce((minId, m) => (m.id < minId ? m.id : minId), rawBatch[0].id);
+          if (beforeId !== undefined && oldestId >= beforeId) break;
+          beforeId = oldestId;
+        }
+      } catch {
+        // Offline or transient network error — fall back to cached messages below
+      }
+
+      const finalMessages = fetchedAny
+        ? Array.from(collectedById.values())
+        : (messagesByConvRef.current[conversationId] ?? []);
+
+      const result = buildConversationTranscript(format, conversation, finalMessages, currentUser);
+      downloadTranscriptFile(result);
+      const formatLabel = format === 'json' ? 'JSON' : 'text';
+      showToast(
+        `Exported ${result.messageCount} ${result.messageCount === 1 ? 'message' : 'messages'} as ${formatLabel}.`,
+      );
+    },
+    [decryptSingleMessage, showToast],
   );
 
   // Flush any offline-queued messages whenever Socket.IO connects
@@ -633,6 +723,7 @@ export default function App() {
   useEffect(() => {
     if (!profile?.onboarded) return;
     let mounted = true;
+    let cleanupListeners: (() => void) | null = null;
 
     connectPulseSocket()
       .then((socket) => {
@@ -641,6 +732,7 @@ export default function App() {
         const onConnect = () => {
           setSocketConnected(true);
           flushOfflineQueue();
+          void fetchCallsData(true);
           if (activeConvIdRef.current) {
             socket.emit('conversation:join', { conversationId: activeConvIdRef.current });
             socket.emit('message:read', { conversationId: activeConvIdRef.current });
@@ -838,7 +930,7 @@ export default function App() {
             const exists = prev.some((c) => c.id === call.id);
             return exists ? prev.map((c) => (c.id === call.id ? call : c)) : [call, ...prev];
           });
-          if (!activeCallSessionRef.current && call.initiatorId !== profileRef.current?.id) {
+          if (!activeCallSessionRef.current) {
             setIncomingCall(call);
           }
         };
@@ -968,6 +1060,33 @@ export default function App() {
         socket.on('admin:reports_refresh', onAdminReportsRefresh);
         socket.on('admin:warning', onAdminWarning);
 
+        cleanupListeners = () => {
+          socket.off('connect', onConnect);
+          socket.off('disconnect', onDisconnect);
+          socket.off('message:new', onMessageNew);
+          socket.off('message:updated', onMessageUpdated);
+          socket.off('message:deleted', onMessageDeletedByAdmin);
+          socket.off('message:delivered', onMessageDelivered);
+          socket.off('message:read', onMessageRead);
+          socket.off('message:reactions', onReactions);
+          socket.off('conversation:pins', onPins);
+          socket.off('typing:update', onTypingUpdate);
+          socket.off('presence:update', onPresence);
+          socket.off('poll:updated', onPollUpdated);
+          socket.off('conversations:refresh', scheduleFetchConversations);
+          socket.off('call:incoming', onCallIncoming);
+          socket.off('call:updated', onCallUpdated);
+          socket.off('call:ended', onCallEnded);
+          socket.off('status:updated', fetchStatusFeed);
+          socket.off('status:viewed', fetchStatusFeed);
+          socket.off('channels:refresh', fetchChannels);
+          socket.off('keys:updated', onKeysUpdated);
+          socket.off('system:config_updated', onSystemConfigUpdated);
+          socket.off('admin:report_new', onAdminReportNew);
+          socket.off('admin:reports_refresh', onAdminReportsRefresh);
+          socket.off('admin:warning', onAdminWarning);
+        };
+
         if (socket.connected) onConnect();
       })
       .catch(() => {
@@ -976,6 +1095,7 @@ export default function App() {
 
     return () => {
       mounted = false;
+      cleanupListeners?.();
     };
   }, [
     profile?.onboarded,
@@ -1863,15 +1983,13 @@ export default function App() {
             <span className="truncate">{maintenanceNotice}</span>
           </div>
         )}
-        {/* Targeted Web / Android System Broadcast Announcements */}
+        {/* System Broadcast Announcements */}
         {(appConfig?.announcements ?? [])
           .filter(
             (a) =>
               a.active &&
               !dismissedAnnouncementIds.includes(a.id) &&
-              (a.targetPlatform === 'all' ||
-                (a.targetPlatform === 'android' && clientPlatform === 'android') ||
-                (a.targetPlatform === 'web' && clientPlatform !== 'android')),
+              a.targetPlatform !== 'android',
           )
           .slice(0, 2)
           .map((ann) => (
@@ -1891,11 +2009,6 @@ export default function App() {
                 <span className="truncate">{ann.body}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <PWAInstallButton
-                  variant="compact"
-                  androidDownloadUrl={appConfig?.androidDownloadUrl}
-                  androidMinVersion={appConfig?.androidMinVersion}
-                />
                 <button
                   type="button"
                   onClick={() => setDismissedAnnouncementIds((prev) => [...prev, ann.id])}
@@ -1935,8 +2048,6 @@ export default function App() {
                 onOpenCommunities={handleOpenCommunities}
                 onOpenJoinInvite={handleOpenJoinInvite}
                 onTogglePinConversation={handleTogglePinConversation}
-                androidDownloadUrl={appConfig?.androidDownloadUrl}
-                androidMinVersion={appConfig?.androidMinVersion}
               />
             </div>
 
@@ -1991,6 +2102,9 @@ export default function App() {
                     isE2eeActive={activeConvE2eeReady}
                     onOpenSafetyNumber={() => setSafetyModalOpen(true)}
                     onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
+                    accentTheme={accentTheme}
+                    onSelectAccentTheme={handleSelectAccentTheme}
+                    onOpenAppearanceSettings={handleOpenAppearanceSettings}
                     onUnblockContact={(uid) => handleToggleBlockUser(uid, true)}
                     onReportMessage={(msg) =>
                       setReportTarget({
@@ -2037,6 +2151,7 @@ export default function App() {
                           defaultWallpaper={profile.chatWallpaper ?? DEFAULT_WALLPAPER_ID}
                           onOpenWallpaperPicker={() => setWallpaperModalOpen(true)}
                           onChangeDisappearingTtl={handleChangeDisappearingTtl}
+                          onExportTranscript={handleExportConversationTranscript}
                           onToggleBlockUser={handleToggleBlockUser}
                           onOpenReportModal={() =>
                             setReportTarget({
@@ -2126,11 +2241,16 @@ export default function App() {
             <SettingsView
               user={profile}
               theme={theme}
+              accentTheme={accentTheme}
+              initialSection={settingsSection}
               appConfig={appConfig}
               localFingerprint={localKeyPair?.fingerprint}
               conversations={conversations}
+              activeConversationId={activeConvId}
               messagesByConv={messagesByConv}
               onToggleTheme={toggleTheme}
+              onSelectAccentTheme={handleSelectAccentTheme}
+              onExportTranscript={handleExportConversationTranscript}
               onProfileUpdated={setProfile}
               onSignOut={handleSignOut}
               onOpenConversation={(convId) => {

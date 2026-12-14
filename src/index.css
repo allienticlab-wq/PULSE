@@ -15,6 +15,123 @@
   --safe-right: env(safe-area-inset-right, 0px);
 }
 
+/* ==========================================================================
+   Pulse Accent Color Themes (Tailwind v4 Dynamic Token Overrides)
+   Scoped via [data-accent] so both :root and nested swatch previews resolve cleanly.
+   ========================================================================== */
+
+[data-accent='nordic-ink'] {
+  --color-indigo-50: #eef2ff;
+  --color-indigo-100: #e0e7ff;
+  --color-indigo-200: #c7d2fe;
+  --color-indigo-300: #a5b4fc;
+  --color-indigo-400: #818cf8;
+  --color-indigo-500: #6366f1;
+  --color-indigo-600: #4f46e5;
+  --color-indigo-700: #4338ca;
+  --color-indigo-800: #3730a3;
+  --color-indigo-900: #312e81;
+  --color-indigo-950: #1e1b4b;
+}
+
+[data-accent='arctic-cobalt'] {
+  --color-indigo-50: #eff6ff;
+  --color-indigo-100: #dbeafe;
+  --color-indigo-200: #bfdbfe;
+  --color-indigo-300: #93c5fd;
+  --color-indigo-400: #60a5fa;
+  --color-indigo-500: #2563eb;
+  --color-indigo-600: #1d4ed8;
+  --color-indigo-700: #1e40af;
+  --color-indigo-800: #1e3a8a;
+  --color-indigo-900: #172554;
+  --color-indigo-950: #0f172a;
+}
+
+[data-accent='fjord-teal'] {
+  --color-indigo-50: #f0fdfa;
+  --color-indigo-100: #ccfbf1;
+  --color-indigo-200: #99f6e4;
+  --color-indigo-300: #5eead4;
+  --color-indigo-400: #2dd4bf;
+  --color-indigo-500: #0d8377;
+  --color-indigo-600: #0f766e;
+  --color-indigo-700: #115e59;
+  --color-indigo-800: #134e4a;
+  --color-indigo-900: #0f3f3c;
+  --color-indigo-950: #042f2e;
+}
+
+[data-accent='boreal-pine'] {
+  --color-indigo-50: #ecfdf5;
+  --color-indigo-100: #d1fae5;
+  --color-indigo-200: #a7f3d0;
+  --color-indigo-300: #6ee7b7;
+  --color-indigo-400: #34d399;
+  --color-indigo-500: #05865e;
+  --color-indigo-600: #047857;
+  --color-indigo-700: #065f46;
+  --color-indigo-800: #064e3b;
+  --color-indigo-900: #053f30;
+  --color-indigo-950: #022c22;
+}
+
+[data-accent='twilight-plum'] {
+  --color-indigo-50: #f5f3ff;
+  --color-indigo-100: #ede9fe;
+  --color-indigo-200: #ddd6fe;
+  --color-indigo-300: #c4b5fd;
+  --color-indigo-400: #a78bfa;
+  --color-indigo-500: #7c3aed;
+  --color-indigo-600: #6d28d9;
+  --color-indigo-700: #5b21b6;
+  --color-indigo-800: #4c1d95;
+  --color-indigo-900: #3b1675;
+  --color-indigo-950: #2e1065;
+}
+
+[data-accent='nordic-rose'] {
+  --color-indigo-50: #fff1f2;
+  --color-indigo-100: #ffe4e6;
+  --color-indigo-200: #fecdd3;
+  --color-indigo-300: #fda4af;
+  --color-indigo-400: #fb7185;
+  --color-indigo-500: #e11d48;
+  --color-indigo-600: #be123c;
+  --color-indigo-700: #9f1239;
+  --color-indigo-800: #881337;
+  --color-indigo-900: #6b102c;
+  --color-indigo-950: #4c0519;
+}
+
+[data-accent='burnished-copper'] {
+  --color-indigo-50: #fff7ed;
+  --color-indigo-100: #ffedd5;
+  --color-indigo-200: #fed7aa;
+  --color-indigo-300: #fdba74;
+  --color-indigo-400: #fb923c;
+  --color-indigo-500: #c2410c;
+  --color-indigo-600: #9a3412;
+  --color-indigo-700: #7c2d12;
+  --color-indigo-800: #682510;
+  --color-indigo-900: #531e0e;
+  --color-indigo-950: #431407;
+}
+
+[data-accent='monolith-slate'] {
+  --color-indigo-50: #f8fafc;
+  --color-indigo-100: #f1f5f9;
+  --color-indigo-200: #e2e8f0;
+  --color-indigo-300: #cbd5e1;
+  --color-indigo-400: #94a3b8;
+  --color-indigo-500: #475569;
+  --color-indigo-600: #334155;
+  --color-indigo-700: #1e293b;
+  --color-indigo-800: #182234;
+  --color-indigo-900: #0f172a;
+  --color-indigo-950: #090e1a;
+}
+
 @layer base {
   html,
   body,
@@ -183,7 +300,7 @@
 }
 
 /* ==========================================================================
-   Pulse Chat Thread Wallpapers (Light & Dark Nordic Ink Parity)
+   Pulse Chat Thread Wallpapers (Light & Dark Parity)
    ========================================================================== */
 
 .pulse-wp-default {
@@ -196,12 +313,12 @@
 /* 1. Architectural Grid (Micro-Dot Matrix) */
 .pulse-wp-pattern-dots {
   background-color: #f4f7fb;
-  background-image: radial-gradient(rgba(79, 70, 229, 0.16) 1.25px, transparent 1.25px);
+  background-image: radial-gradient(color-mix(in srgb, var(--color-indigo-600) 18%, transparent) 1.25px, transparent 1.25px);
   background-size: 20px 20px;
 }
 .dark .pulse-wp-pattern-dots {
   background-color: #0a101f;
-  background-image: radial-gradient(rgba(129, 140, 248, 0.2) 1.25px, transparent 1.25px);
+  background-image: radial-gradient(color-mix(in srgb, var(--color-indigo-400) 22%, transparent) 1.25px, transparent 1.25px);
   background-size: 20px 20px;
 }
 
@@ -233,15 +350,15 @@
 .pulse-wp-pattern-mesh {
   background-color: #f4f7fc;
   background-image:
-    linear-gradient(to right, rgba(79, 70, 229, 0.08) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(79, 70, 229, 0.08) 1px, transparent 1px);
+    linear-gradient(to right, color-mix(in srgb, var(--color-indigo-600) 9%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--color-indigo-600) 9%, transparent) 1px, transparent 1px);
   background-size: 28px 28px;
 }
 .dark .pulse-wp-pattern-mesh {
   background-color: #09101f;
   background-image:
-    linear-gradient(to right, rgba(129, 140, 248, 0.1) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(129, 140, 248, 0.1) 1px, transparent 1px);
+    linear-gradient(to right, color-mix(in srgb, var(--color-indigo-400) 11%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--color-indigo-400) 11%, transparent) 1px, transparent 1px);
   background-size: 28px 28px;
 }
 

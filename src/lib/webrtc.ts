@@ -35,10 +35,14 @@ export interface RemotePeerState {
   displayName: string;
   avatarUrl: string | null;
   stream: MediaStream | null;
+  audioStream: MediaStream | null;
+  videoStream: MediaStream | null;
+  streamVersion: number;
   muted: boolean;
   videoEnabled: boolean;
   screenSharing: boolean;
   connectionState: RTCPeerConnectionState | 'connecting';
+  iceConnectionState: RTCIceConnectionState;
   reconnecting: boolean;
 }
 
@@ -86,6 +90,11 @@ interface InternalPeerEntry {
   pc: RTCPeerConnection;
   state: RemotePeerState;
   tracks: MediaStreamTrack[];
+  remoteCombinedStream: MediaStream;
+  remoteAudioStream: MediaStream;
+  remoteVideoStream: MediaStream;
+  explicitVideoOff: boolean;
+  signalQueue: Promise<void>;
   audioSender: RTCRtpSender | null;
   videoSender: RTCRtpSender | null;
   pendingCandidates: RTCIceCandidateInit[];
@@ -593,6 +602,10 @@ export class PulseWebRTCManager {
     let audioReady = false;
     let videoReady = false;
 
+    // Bind socket listeners immediately BEFORE getUserMedia so incoming signals during
+    // a browser permission prompt are never dropped.
+    this.bindSocketListeners();
+
     if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
       try {
         let stream: MediaStream;
@@ -638,6 +651,7 @@ export class PulseWebRTCManager {
     }
 
     if (this.destroyed) {
+      this.unbindSocketListeners();
       this.localStream?.getTracks().forEach((t) => t.stop());
       this.localStream = null;
       return { audioReady: false, videoReady: false };
@@ -647,19 +661,56 @@ export class PulseWebRTCManager {
     this.videoEnabled = videoReady;
     this.callbacks.onLocalStreamChanged(this.getActiveOutboundStream());
 
-    this.bindSocketListeners();
-    this.socket.emit('call:join_room', {
-      callId: this.callId,
-      muted: this.muted,
-      videoEnabled: this.videoEnabled,
-      screenSharing: false,
-    });
+    // Bind acquired local tracks to any peer that already signaled while permission prompt was open
+    for (const entry of this.peers.values()) {
+      const needsRenegotiation = await this.bindLocalTracksToTransceivers(entry);
+      if (needsRenegotiation && entry.pc.signalingState === 'stable') {
+        void this.enqueuePeerOp(entry, () => this.createAndSendOfferUnlocked(entry, false));
+      }
+    }
+
+    this.emitJoinRoom();
 
     this.statsTimer = window.setInterval(() => {
       this.pollNetworkStatsAndAdapt();
     }, 2000);
 
     return { audioReady, videoReady };
+  }
+
+  private lastJoinAckAt = 0;
+
+  private emitJoinRoom() {
+    if (this.destroyed) return;
+    this.socket.emit(
+      'call:join_room',
+      {
+        callId: this.callId,
+        muted: this.muted,
+        videoEnabled: this.videoEnabled,
+        screenSharing: this.screenSharing,
+      },
+      (ack?: { ok?: boolean; peers?: PeerPresencePayload[]; error?: string }) => {
+        if (this.destroyed) return;
+        if (ack?.ok && Array.isArray(ack.peers) && ack.peers.length > 0) {
+          this.lastJoinAckAt = Date.now();
+          void this.processRoomPeers(ack.peers);
+        } else if (ack && ack.ok === false && ack.error) {
+          this.callbacks.onNotice(`Call signaling error: ${ack.error}`);
+        }
+      },
+    );
+  }
+
+  private enqueuePeerOp(entry: InternalPeerEntry, op: () => Promise<void>): Promise<void> {
+    const next = entry.signalQueue
+      .catch(() => {})
+      .then(async () => {
+        if (this.destroyed || entry.pc.signalingState === 'closed') return;
+        await op();
+      });
+    entry.signalQueue = next;
+    return next;
   }
 
   private applyTrackContentHints(stream: MediaStream, isScreen = false) {
@@ -700,18 +751,13 @@ export class PulseWebRTCManager {
 
   private handleSocketReconnected = () => {
     if (this.destroyed) return;
-    this.socket.emit('call:join_room', {
-      callId: this.callId,
-      muted: this.muted,
-      videoEnabled: this.videoEnabled,
-      screenSharing: this.screenSharing,
-    });
+    this.emitJoinRoom();
     for (const entry of this.peers.values()) {
       if (
         entry.pc.iceConnectionState === 'disconnected' ||
         entry.pc.iceConnectionState === 'failed'
       ) {
-        this.createAndSendOffer(entry, true);
+        void this.createAndSendOffer(entry, true);
       }
     }
   };
@@ -721,24 +767,56 @@ export class PulseWebRTCManager {
     peers: PeerPresencePayload[];
   }) => {
     if (this.destroyed || payload.callId !== this.callId) return;
-    for (const peer of payload.peers) {
+    // Skip duplicate event emitted immediately after the call:join_room ack delivered the exact same roster
+    if (Date.now() - this.lastJoinAckAt < 750) return;
+    await this.processRoomPeers(payload.peers);
+  };
+
+  private async processRoomPeers(peers: PeerPresencePayload[]) {
+    for (const peer of peers) {
       if (peer.userId === this.currentUserId) continue;
       const entry = this.getOrCreatePeer(peer.userId, peer);
-      if (this.currentUserId > peer.userId && entry.pc.signalingState === 'stable') {
-        await this.createAndSendOffer(entry, false);
+      // Only initiate an offer when ICE has not already started checking/connected
+      const iceState = entry.pc.iceConnectionState;
+      const needsOffer =
+        this.currentUserId > peer.userId &&
+        entry.pc.signalingState === 'stable' &&
+        !entry.makingOffer &&
+        (iceState === 'new' || iceState === 'failed' || iceState === 'disconnected');
+      if (needsOffer) {
+        const shouldRestart = iceState === 'failed' || iceState === 'disconnected';
+        await this.enqueuePeerOp(entry, () =>
+          this.createAndSendOfferUnlocked(entry, shouldRestart),
+        );
       }
     }
-  };
+  }
 
   private handlePeerReady = async (payload: PeerPresencePayload & { callId: number }) => {
     if (this.destroyed || payload.callId !== this.callId || payload.userId === this.currentUserId) {
       return;
     }
 
+    // If an existing peer entry was already closed/failed when the remote peer rejoined, reset it cleanly
+    const prev = this.peers.get(payload.userId);
+    if (
+      prev &&
+      (prev.pc.connectionState === 'closed' ||
+        prev.pc.iceConnectionState === 'closed' ||
+        prev.pc.iceConnectionState === 'failed')
+    ) {
+      this.removePeer(payload.userId);
+    }
+
     const entry = this.getOrCreatePeer(payload.userId, payload);
 
-    if (this.currentUserId > payload.userId && entry.pc.signalingState === 'stable') {
-      await this.createAndSendOffer(entry, false);
+    if (this.currentUserId > payload.userId) {
+      await this.enqueuePeerOp(entry, async () => {
+        if (entry.pc.signalingState !== 'stable' || entry.makingOffer) return;
+        // Remote peer just freshly joined (or rejoined) the room, so send offer (with ICE restart if already negotiated)
+        const shouldRestart = Boolean(entry.pc.remoteDescription);
+        await this.createAndSendOfferUnlocked(entry, shouldRestart);
+      });
     }
   };
 
@@ -758,8 +836,16 @@ export class PulseWebRTCManager {
     const entry = this.peers.get(payload.userId);
     if (!entry) return;
     if (payload.muted !== undefined) entry.state.muted = payload.muted;
-    if (payload.videoEnabled !== undefined) entry.state.videoEnabled = payload.videoEnabled;
-    if (payload.screenSharing !== undefined) entry.state.screenSharing = payload.screenSharing;
+    if (payload.videoEnabled !== undefined) {
+      entry.state.videoEnabled = payload.videoEnabled;
+      entry.explicitVideoOff = !payload.videoEnabled && !entry.state.screenSharing;
+    }
+    if (payload.screenSharing !== undefined) {
+      entry.state.screenSharing = payload.screenSharing;
+      if (payload.screenSharing) {
+        entry.explicitVideoOff = false;
+      }
+    }
     this.emitPeers();
   };
 
@@ -781,7 +867,7 @@ export class PulseWebRTCManager {
     }
   };
 
-  private handleSignal = async (payload: SignalPayload) => {
+  private handleSignal = (payload: SignalPayload) => {
     if (
       this.destroyed ||
       payload.callId !== this.callId ||
@@ -799,6 +885,12 @@ export class PulseWebRTCManager {
       screenSharing: false,
     });
 
+    // Strictly serialize all SDP descriptions and ICE candidates per peer to prevent
+    // concurrent setRemoteDescription / createAnswer / addIceCandidate state races.
+    void this.enqueuePeerOp(entry, () => this.processSignalUnlocked(entry, payload));
+  };
+
+  private async processSignalUnlocked(entry: InternalPeerEntry, payload: SignalPayload) {
     const pc = entry.pc;
     const polite = this.currentUserId < payload.fromUserId;
 
@@ -811,11 +903,17 @@ export class PulseWebRTCManager {
         entry.ignoreOffer = !polite && offerCollision;
         if (entry.ignoreOffer) return;
 
+        // Ignore stale answers when we are already stable
+        if (payload.description.type === 'answer' && pc.signalingState !== 'have-local-offer') {
+          return;
+        }
+
         if (offerCollision && pc.signalingState !== 'stable') {
           await pc.setLocalDescription({ type: 'rollback' });
         }
 
         await pc.setRemoteDescription(new RTCSessionDescription(payload.description));
+        entry.ignoreOffer = false;
         await this.flushPendingCandidates(entry);
 
         if (payload.description.type === 'offer') {
@@ -848,6 +946,8 @@ export class PulseWebRTCManager {
           }
         }
       } else if (payload.candidate) {
+        // Per W3C Perfect Negotiation, discard candidates associated with an ignored glare offer
+        if (entry.ignoreOffer) return;
         if (pc.remoteDescription && pc.remoteDescription.type) {
           try {
             await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
@@ -858,12 +958,13 @@ export class PulseWebRTCManager {
           entry.pendingCandidates.push(payload.candidate);
         }
       }
-    } catch {
-      if (!this.destroyed && pc.iceConnectionState === 'failed') {
+    } catch (err) {
+      console.warn('WebRTC signaling error:', err);
+      if (!this.destroyed && (pc.iceConnectionState === 'failed' || pc.signalingState !== 'stable')) {
         this.scheduleIceRestart(entry);
       }
     }
-  };
+  }
 
   private async flushPendingCandidates(entry: InternalPeerEntry) {
     if (entry.pendingCandidates.length === 0) return;
@@ -879,25 +980,45 @@ export class PulseWebRTCManager {
 
   /**
    * Configures W3C transceiver codec preferences to prioritize Opus (audio)
-   * and VP8 -> H.264 Constrained Baseline (video) with intact RTX/RED/FEC repair.
+   * and VP8 -> H.264 Constrained Baseline (video) using only codecs supported
+   * by BOTH sender and receiver so Safari/Firefox/Chrome negotiation never rejects.
    */
   private applyCodecPreferences(pc: RTCPeerConnection) {
-    if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') {
+    if (
+      typeof RTCRtpSender === 'undefined' ||
+      typeof RTCRtpSender.getCapabilities !== 'function'
+    ) {
       return;
     }
 
-    const audioCaps = RTCRtpSender.getCapabilities('audio')?.codecs ?? [];
-    const videoCaps = RTCRtpSender.getCapabilities('video')?.codecs ?? [];
-    const preferredAudio = audioCaps.length > 0 ? prioritizeCodecList(audioCaps, 'audio') : null;
-    const preferredVideo = videoCaps.length > 0 ? prioritizeCodecList(videoCaps, 'video') : null;
+    const intersectSendRecv = (kind: 'audio' | 'video'): RTCRtpCodec[] | null => {
+      const sendCaps = RTCRtpSender.getCapabilities(kind)?.codecs ?? [];
+      if (sendCaps.length === 0) return null;
+      const recvCaps =
+        typeof RTCRtpReceiver !== 'undefined' && typeof RTCRtpReceiver.getCapabilities === 'function'
+          ? (RTCRtpReceiver.getCapabilities(kind)?.codecs ?? [])
+          : sendCaps;
+      const recvKeys = new Set(
+        recvCaps.map((c) => `${c.mimeType.toLowerCase()}|${(c.sdpFmtpLine ?? '').toLowerCase()}`),
+      );
+      const common = sendCaps.filter((c) =>
+        recvKeys.has(`${c.mimeType.toLowerCase()}|${(c.sdpFmtpLine ?? '').toLowerCase()}`),
+      );
+      const pool = common.length > 0 ? common : sendCaps;
+      return prioritizeCodecList(pool, kind);
+    };
+
+    const preferredAudio = intersectSendRecv('audio');
+    const preferredVideo = intersectSendRecv('video');
 
     for (const transceiver of pc.getTransceivers()) {
       if (typeof transceiver.setCodecPreferences !== 'function') continue;
+      if (transceiver.currentDirection === 'stopped') continue;
       const kind = transceiver.sender.track?.kind ?? transceiver.receiver.track?.kind;
       try {
-        if (kind === 'audio' && preferredAudio) {
+        if (kind === 'audio' && preferredAudio && preferredAudio.length > 0) {
           transceiver.setCodecPreferences(preferredAudio);
-        } else if (kind === 'video' && preferredVideo) {
+        } else if (kind === 'video' && preferredVideo && preferredVideo.length > 0) {
           transceiver.setCodecPreferences(preferredVideo);
         }
       } catch {
@@ -920,13 +1041,15 @@ export class PulseWebRTCManager {
 
   /**
    * Ensures both audio and video Unified-Plan transceivers are `sendrecv` and bound
-   * to the active local tracks so camera & screen-share toggles never need mid-call renegotiation.
+   * to the active local tracks. Returns true if SDP renegotiation is needed to activate
+   * sending on a previously `recvonly`/`inactive` or newly added transceiver.
    */
-  private async bindLocalTracksToTransceivers(entry: InternalPeerEntry) {
+  private async bindLocalTracksToTransceivers(entry: InternalPeerEntry): Promise<boolean> {
     const pc = entry.pc;
     const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
     const audioTrack = this.getActiveAudioTrack();
     const videoTrack = this.getActiveVideoTrack();
+    let needsRenegotiation = false;
 
     let audioTransceiver = pc
       .getTransceivers()
@@ -944,22 +1067,44 @@ export class PulseWebRTCManager {
       );
 
     if (!audioTransceiver) {
-      audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      audioTransceiver = pc.addTransceiver(audioTrack ?? 'audio', { direction: 'sendrecv' });
+      if (audioTrack) needsRenegotiation = true;
     } else {
       try {
-        audioTransceiver.direction = 'sendrecv';
+        if (audioTransceiver.direction !== 'sendrecv') {
+          audioTransceiver.direction = 'sendrecv';
+        }
       } catch {
         // Ignore if transceiver direction is immutable
+      }
+      if (
+        audioTrack &&
+        audioTransceiver.currentDirection !== null &&
+        audioTransceiver.currentDirection !== 'sendrecv' &&
+        audioTransceiver.currentDirection !== 'sendonly'
+      ) {
+        needsRenegotiation = true;
       }
     }
 
     if (!videoTransceiver) {
-      videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
+      videoTransceiver = pc.addTransceiver(videoTrack ?? 'video', { direction: 'sendrecv' });
+      if (videoTrack) needsRenegotiation = true;
     } else {
       try {
-        videoTransceiver.direction = 'sendrecv';
+        if (videoTransceiver.direction !== 'sendrecv') {
+          videoTransceiver.direction = 'sendrecv';
+        }
       } catch {
         // Ignore if transceiver direction is immutable
+      }
+      if (
+        videoTrack &&
+        videoTransceiver.currentDirection !== null &&
+        videoTransceiver.currentDirection !== 'sendrecv' &&
+        videoTransceiver.currentDirection !== 'sendonly'
+      ) {
+        needsRenegotiation = true;
       }
     }
 
@@ -969,16 +1114,52 @@ export class PulseWebRTCManager {
     if (entry.audioSender.track !== audioTrack) {
       await entry.audioSender.replaceTrack(audioTrack).catch(() => {});
     }
-    if (audioTrack) {
-      this.configureSenderParameters(entry.audioSender, 'audio', profile);
-    }
-
     if (entry.videoSender.track !== videoTrack) {
       await entry.videoSender.replaceTrack(videoTrack).catch(() => {});
     }
-    if (videoTrack) {
-      this.configureSenderParameters(entry.videoSender, 'video', profile);
+    // Only tune RTP sender parameters once ICE has connected (pre-negotiation setParameters can fail on mobile Safari/Chrome)
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      if (audioTrack) {
+        void this.configureSenderParameters(entry.audioSender, 'audio', profile);
+      }
+      if (videoTrack) {
+        void this.configureSenderParameters(entry.videoSender, 'video', profile);
+      }
     }
+    return needsRenegotiation;
+  }
+
+  private syncPeerRemoteStreams(entry: InternalPeerEntry) {
+    const live = entry.tracks.filter((t) => t.readyState !== 'ended');
+    entry.tracks = live;
+
+    const syncStream = (target: MediaStream, desired: MediaStreamTrack[]) => {
+      const desiredIds = new Set(desired.map((t) => t.id));
+      for (const existing of target.getTracks()) {
+        if (!desiredIds.has(existing.id) || existing.readyState === 'ended') {
+          target.removeTrack(existing);
+        }
+      }
+      const existingIds = new Set(target.getTracks().map((t) => t.id));
+      for (const track of desired) {
+        if (!existingIds.has(track.id)) {
+          target.addTrack(track);
+        }
+      }
+    };
+
+    const liveAudio = live.filter((t) => t.kind === 'audio');
+    const liveVideo = live.filter((t) => t.kind === 'video');
+
+    syncStream(entry.remoteCombinedStream, live);
+    syncStream(entry.remoteAudioStream, liveAudio);
+    syncStream(entry.remoteVideoStream, liveVideo);
+
+    entry.state.stream = live.length > 0 ? entry.remoteCombinedStream : null;
+    entry.state.audioStream = liveAudio.length > 0 ? entry.remoteAudioStream : null;
+    entry.state.videoStream = liveVideo.length > 0 ? entry.remoteVideoStream : null;
+    entry.state.streamVersion += 1;
+    this.emitPeers();
   }
 
   private getOrCreatePeer(userId: number, meta: PeerPresencePayload): InternalPeerEntry {
@@ -989,6 +1170,7 @@ export class PulseWebRTCManager {
       existing.state.muted = meta.muted;
       existing.state.videoEnabled = meta.videoEnabled;
       existing.state.screenSharing = meta.screenSharing;
+      existing.explicitVideoOff = !meta.videoEnabled && !meta.screenSharing;
       this.emitPeers();
       return existing;
     }
@@ -1002,6 +1184,9 @@ export class PulseWebRTCManager {
 
     const initialProfile = ADAPTIVE_PROFILES.hd;
     const isOfferer = this.currentUserId > userId;
+    const remoteCombinedStream = new MediaStream();
+    const remoteAudioStream = new MediaStream();
+    const remoteVideoStream = new MediaStream();
 
     const entry: InternalPeerEntry = {
       pc,
@@ -1010,13 +1195,22 @@ export class PulseWebRTCManager {
         displayName: meta.displayName,
         avatarUrl: meta.avatarUrl,
         stream: null,
+        audioStream: null,
+        videoStream: null,
+        streamVersion: 0,
         muted: meta.muted,
         videoEnabled: meta.videoEnabled,
         screenSharing: meta.screenSharing,
         connectionState: 'connecting',
+        iceConnectionState: 'new',
         reconnecting: false,
       },
       tracks: [],
+      remoteCombinedStream,
+      remoteAudioStream,
+      remoteVideoStream,
+      explicitVideoOff: !meta.videoEnabled && !meta.screenSharing,
+      signalQueue: Promise.resolve(),
       audioSender: null,
       videoSender: null,
       pendingCandidates: [],
@@ -1037,37 +1231,30 @@ export class PulseWebRTCManager {
       lastSentHintAt: 0,
     };
 
-    // Offerer pre-allocates both audio & video sendrecv transceivers so camera/screen-share
-    // toggles work instantly without mid-call SDP renegotiation. Answerer binds on setRemoteDescription.
+    // Offerer pre-allocates both audio & video sendrecv transceivers directly with any active tracks
+    // (no un-awaited replaceTrack race before createOffer). Answerer binds on setRemoteDescription.
     if (isOfferer) {
       const outbound = this.getActiveOutboundStream() ?? new MediaStream();
       const audioTrack = this.getActiveAudioTrack();
       const videoTrack = this.getActiveVideoTrack();
 
-      const audioTransceiver = pc.addTransceiver('audio', {
+      const audioTransceiver = pc.addTransceiver(audioTrack ?? 'audio', {
         direction: 'sendrecv',
         streams: [outbound],
       });
-      const videoTransceiver = pc.addTransceiver('video', {
+      const videoTransceiver = pc.addTransceiver(videoTrack ?? 'video', {
         direction: 'sendrecv',
         streams: [outbound],
       });
       entry.audioSender = audioTransceiver.sender;
       entry.videoSender = videoTransceiver.sender;
 
-      if (audioTrack) {
-        audioTransceiver.sender.replaceTrack(audioTrack).catch(() => {});
-        this.configureSenderParameters(audioTransceiver.sender, 'audio', initialProfile);
-      }
-      if (videoTrack) {
-        videoTransceiver.sender.replaceTrack(videoTrack).catch(() => {});
-        this.configureSenderParameters(videoTransceiver.sender, 'video', initialProfile);
-      }
       this.applyCodecPreferences(pc);
     }
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && !this.destroyed) {
+      // Skip empty end-of-candidates strings that older Safari rejects in addIceCandidate
+      if (event.candidate && event.candidate.candidate && !this.destroyed) {
         this.socket.emit('call:signal', {
           callId: this.callId,
           targetUserId: userId,
@@ -1083,18 +1270,11 @@ export class PulseWebRTCManager {
       );
       entry.tracks.push(incomingTrack);
 
-      const refreshRemoteStream = () => {
-        const live = entry.tracks.filter((t) => t.readyState !== 'ended');
-        entry.tracks = live;
-        entry.state.stream = live.length > 0 ? new MediaStream(live) : null;
-        this.emitPeers();
-      };
-
       incomingTrack.onunmute = () => {
-        if (incomingTrack.kind === 'video') {
+        if (incomingTrack.kind === 'video' && !entry.explicitVideoOff) {
           entry.state.videoEnabled = true;
         }
-        refreshRemoteStream();
+        this.syncPeerRemoteStreams(entry);
       };
 
       incomingTrack.onmute = () => {
@@ -1103,17 +1283,21 @@ export class PulseWebRTCManager {
 
       incomingTrack.onended = () => {
         entry.tracks = entry.tracks.filter((t) => t.id !== incomingTrack.id);
-        refreshRemoteStream();
+        this.syncPeerRemoteStreams(entry);
       };
 
-      refreshRemoteStream();
+      this.syncPeerRemoteStreams(entry);
     };
 
     pc.oniceconnectionstatechange = () => {
       const iceState = pc.iceConnectionState;
+      entry.state.iceConnectionState = iceState;
       if (iceState === 'connected' || iceState === 'completed') {
         entry.iceRestartAttempts = 0;
         entry.state.reconnecting = false;
+        if (entry.state.connectionState === 'connecting' || entry.state.connectionState === 'new') {
+          entry.state.connectionState = 'connected';
+        }
         if (entry.disconnectGraceTimer) {
           window.clearTimeout(entry.disconnectGraceTimer);
           entry.disconnectGraceTimer = null;
@@ -1126,10 +1310,15 @@ export class PulseWebRTCManager {
           window.clearTimeout(entry.handshakeTimer);
           entry.handshakeTimer = null;
         }
-        this.callbacks.onNetworkQualityChanged(
-          ADAPTIVE_PROFILES[entry.bitrateTier].quality,
-          null,
-        );
+        // Apply initial resilient RTP sender parameters now that transport is negotiated
+        const activeProfile = ADAPTIVE_PROFILES[entry.bitrateTier];
+        if (entry.audioSender?.track) {
+          void this.configureSenderParameters(entry.audioSender, 'audio', activeProfile);
+        }
+        if (entry.videoSender?.track) {
+          void this.configureSenderParameters(entry.videoSender, 'video', activeProfile);
+        }
+        this.callbacks.onNetworkQualityChanged(activeProfile.quality, null);
         this.emitPeers();
       } else if (iceState === 'disconnected') {
         // Give transient Wi-Fi/4G micro-drops 2.5s to self-heal before triggering ICE restart
@@ -1156,6 +1345,8 @@ export class PulseWebRTCManager {
         this.callbacks.onNetworkQualityChanged('reconnecting', null);
         this.emitPeers();
         this.scheduleIceRestart(entry);
+      } else {
+        this.emitPeers();
       }
     };
 
@@ -1174,28 +1365,37 @@ export class PulseWebRTCManager {
       this.emitPeers();
     };
 
-    // Handshake watchdog: if ICE hasn't connected after 7s, automatically retry offer/ICE restart
-    entry.handshakeTimer = window.setTimeout(() => {
-      entry.handshakeTimer = null;
-      if (this.destroyed) return;
-      const connected =
-        pc.iceConnectionState === 'connected' ||
-        pc.iceConnectionState === 'completed' ||
-        pc.connectionState === 'connected';
-      if (!connected) {
+    // Periodic handshake watchdog: retries up to 4 times every 4.5s until ICE connects
+    let handshakeRetries = 0;
+    const scheduleHandshakeWatchdog = () => {
+      entry.handshakeTimer = window.setTimeout(() => {
+        entry.handshakeTimer = null;
+        if (this.destroyed) return;
+        const connected =
+          pc.iceConnectionState === 'connected' ||
+          pc.iceConnectionState === 'completed' ||
+          pc.connectionState === 'connected';
+        if (connected) return;
+
+        handshakeRetries += 1;
         if (isOfferer) {
-          this.createAndSendOffer(entry, true);
+          void this.createAndSendOffer(entry, true);
         } else if (pc.remoteDescription === null) {
-          // Ask the offerer to re-announce by re-emitting room presence
-          this.socket.emit('call:join_room', {
-            callId: this.callId,
-            muted: this.muted,
-            videoEnabled: this.videoEnabled,
-            screenSharing: this.screenSharing,
-          });
+          this.emitJoinRoom();
+        } else if (handshakeRetries >= 2) {
+          void this.createAndSendOffer(entry, true);
         }
-      }
-    }, 7000);
+
+        if (handshakeRetries < 4) {
+          scheduleHandshakeWatchdog();
+        } else {
+          this.callbacks.onNotice(
+            'Media connection is taking longer than expected — tap Reconnect or try switching Wi-Fi/cellular.',
+          );
+        }
+      }, 4500);
+    };
+    scheduleHandshakeWatchdog();
 
     this.peers.set(userId, entry);
     this.emitPeers();
@@ -1284,15 +1484,18 @@ export class PulseWebRTCManager {
     return composed;
   }
 
-  private async createAndSendOffer(entry: InternalPeerEntry, iceRestart: boolean) {
-    if (this.destroyed || entry.makingOffer) return;
+  private createAndSendOffer(entry: InternalPeerEntry, iceRestart: boolean): Promise<void> {
+    return this.enqueuePeerOp(entry, () => this.createAndSendOfferUnlocked(entry, iceRestart));
+  }
+
+  private async createAndSendOfferUnlocked(entry: InternalPeerEntry, iceRestart: boolean) {
+    if (this.destroyed || entry.makingOffer || entry.pc.signalingState === 'closed') return;
     try {
       entry.makingOffer = true;
       this.applyCodecPreferences(entry.pc);
+      // Unified Plan transceivers are already added; avoid legacy offerToReceive* flags that can conflict on Safari
       const rawOffer = await entry.pc.createOffer({
         iceRestart,
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: true,
       });
       if (this.destroyed) return;
 
@@ -1322,15 +1525,21 @@ export class PulseWebRTCManager {
           iceRestart,
         });
       }
-    } catch {
-      // Offer race handled cleanly via Perfect Negotiation
+    } catch (err) {
+      console.warn('WebRTC createAndSendOffer error:', err);
     } finally {
       entry.makingOffer = false;
     }
   }
 
   private scheduleIceRestart(entry: InternalPeerEntry) {
-    if (this.destroyed || entry.restartTimer || entry.iceRestartAttempts >= 5) return;
+    if (this.destroyed || entry.restartTimer) return;
+    if (entry.iceRestartAttempts >= 5) {
+      this.callbacks.onNotice(
+        'Direct peer media connection failed (firewall or strict mobile NAT). Tap Reconnect or switch networks.',
+      );
+      return;
+    }
     const isOfferer = this.currentUserId > entry.state.userId;
     const baseDelay = isOfferer ? 800 : 2800;
     const delayMs = Math.min(8000, baseDelay * 2 ** entry.iceRestartAttempts);
@@ -1342,16 +1551,17 @@ export class PulseWebRTCManager {
         (entry.pc.iceConnectionState === 'disconnected' ||
           entry.pc.iceConnectionState === 'failed')
       ) {
-        this.createAndSendOffer(entry, true);
+        void this.createAndSendOffer(entry, true);
       }
     }, delayMs);
   }
 
   triggerIceRestartAll() {
+    this.emitJoinRoom();
     for (const entry of this.peers.values()) {
       entry.iceRestartAttempts = 0;
       entry.state.reconnecting = true;
-      this.createAndSendOffer(entry, true);
+      void this.createAndSendOffer(entry, true);
     }
     this.emitPeers();
   }
@@ -1402,14 +1612,40 @@ export class PulseWebRTCManager {
   private async replaceAudioTrackOnAllPeers(track: MediaStreamTrack | null) {
     for (const entry of this.peers.values()) {
       const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
+      let needsRenegotiation = false;
       if (!entry.audioSender) {
-        await this.bindLocalTracksToTransceivers(entry);
+        needsRenegotiation = await this.bindLocalTracksToTransceivers(entry);
+      } else {
+        const transceiver = entry.pc
+          .getTransceivers()
+          .find((t) => t.sender === entry.audioSender);
+        if (transceiver && track) {
+          try {
+            if (transceiver.direction !== 'sendrecv') transceiver.direction = 'sendrecv';
+          } catch {
+            // Ignore immutable direction
+          }
+          if (
+            transceiver.currentDirection !== null &&
+            transceiver.currentDirection !== 'sendrecv' &&
+            transceiver.currentDirection !== 'sendonly'
+          ) {
+            needsRenegotiation = true;
+          }
+        }
       }
       if (entry.audioSender) {
         await entry.audioSender.replaceTrack(track).catch(() => {});
-        if (track) {
-          this.configureSenderParameters(entry.audioSender, 'audio', profile);
+        if (
+          track &&
+          (entry.pc.iceConnectionState === 'connected' ||
+            entry.pc.iceConnectionState === 'completed')
+        ) {
+          void this.configureSenderParameters(entry.audioSender, 'audio', profile);
         }
+      }
+      if (needsRenegotiation) {
+        await this.createAndSendOffer(entry, false);
       }
     }
   }
@@ -1550,8 +1786,12 @@ export class PulseWebRTCManager {
   private async replaceOrAddVideoTrack(track: MediaStreamTrack | null) {
     for (const entry of this.peers.values()) {
       const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
-      if (!entry.videoSender) {
-        const existingTransceiver = entry.pc
+      let existingTransceiver = entry.videoSender
+        ? entry.pc.getTransceivers().find((t) => t.sender === entry.videoSender)
+        : undefined;
+
+      if (!existingTransceiver) {
+        existingTransceiver = entry.pc
           .getTransceivers()
           .find(
             (t) =>
@@ -1559,19 +1799,38 @@ export class PulseWebRTCManager {
               (t.receiver.track?.kind === 'video' || t.sender.track?.kind === 'video'),
           );
         if (existingTransceiver) {
-          try {
-            existingTransceiver.direction = 'sendrecv';
-          } catch {
-            // Ignore immutable direction
-          }
           entry.videoSender = existingTransceiver.sender;
         }
       }
 
       if (entry.videoSender) {
+        let needsRenegotiation = false;
+        if (existingTransceiver && track) {
+          try {
+            if (existingTransceiver.direction !== 'sendrecv') {
+              existingTransceiver.direction = 'sendrecv';
+            }
+          } catch {
+            // Ignore immutable direction
+          }
+          if (
+            existingTransceiver.currentDirection !== null &&
+            existingTransceiver.currentDirection !== 'sendrecv' &&
+            existingTransceiver.currentDirection !== 'sendonly'
+          ) {
+            needsRenegotiation = true;
+          }
+        }
         await entry.videoSender.replaceTrack(track).catch(() => {});
-        if (track) {
-          this.configureSenderParameters(entry.videoSender, 'video', profile);
+        if (
+          track &&
+          (entry.pc.iceConnectionState === 'connected' ||
+            entry.pc.iceConnectionState === 'completed')
+        ) {
+          void this.configureSenderParameters(entry.videoSender, 'video', profile);
+        }
+        if (needsRenegotiation) {
+          await this.createAndSendOffer(entry, false);
         }
       } else if (track) {
         const outbound = this.getActiveOutboundStream() ?? new MediaStream([track]);
@@ -1580,7 +1839,6 @@ export class PulseWebRTCManager {
           streams: [outbound],
         });
         entry.videoSender = added.sender;
-        this.configureSenderParameters(added.sender, 'video', profile);
         this.applyCodecPreferences(entry.pc);
         await this.createAndSendOffer(entry, false);
       }

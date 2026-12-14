@@ -96,7 +96,7 @@ export function renderPrivacyPolicyHtml(ctx: LegalPageContext): string {
     'Privacy Policy',
     ctx,
     `<h1>Privacy Policy</h1>
-    <p class="meta">Effective Date: December 2026 · Applies to ${safeApp} Web (${safeDomain}) and Android App (<code>in.xperiserv.pulse</code>)</p>
+    <p class="meta">Effective Date: December 2026 · Applies to ${safeApp} Web App (${safeDomain})</p>
 
     <h2>1. Information We Collect</h2>
     <ul>
@@ -106,11 +106,11 @@ export function renderPrivacyPolicyHtml(ctx: LegalPageContext): string {
       <li><strong>Safety &amp; Moderation Reports:</strong> If you report a user or message, we store the report reason, optional notes, and referenced message context so administrators can investigate abuse.</li>
     </ul>
 
-    <h2>2. Device Permissions (Android)</h2>
+    <h2>2. Browser Permissions</h2>
     <ul>
       <li><strong>Camera &amp; Microphone:</strong> Requested only when you place or answer a voice/video call or scan a Pulse ID QR code.</li>
       <li><strong>Notifications:</strong> Used to alert you about incoming messages, calls, and system notices.</li>
-      <li><strong>File Picker:</strong> Uses Android's system file picker so you explicitly choose individual files without granting broad device storage access.</li>
+      <li><strong>File Picker:</strong> Uses your browser's standard file selector so you explicitly choose individual files to upload.</li>
     </ul>
 
     <h2>3. How We Use &amp; Protect Data</h2>
@@ -159,11 +159,11 @@ export function renderAccountDeletionHtml(ctx: LegalPageContext): string {
     'Account & Data Deletion',
     ctx,
     `<h1>Account &amp; Data Deletion</h1>
-    <p class="meta">Google Play User Data Deletion Resource · ${safeApp} (<code>in.xperiserv.pulse</code>)</p>
+    <p class="meta">User Data Deletion Resource · ${safeApp}</p>
 
     <h2>Delete Immediately Inside the App (Recommended)</h2>
     <ol>
-      <li>Open ${safeApp} on Android or Web and sign in to your account via Email OTP.</li>
+      <li>Open ${safeApp} in your web browser and sign in to your account via Email OTP.</li>
       <li>Go to <strong>Settings → Security</strong>.</li>
       <li>Scroll to <strong>Delete Account</strong>, type <code>DELETE</code> to confirm, and tap <strong>Permanently Delete Account</strong>.</li>
     </ol>

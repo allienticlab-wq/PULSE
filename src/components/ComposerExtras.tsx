@@ -4,6 +4,7 @@ import {
   FileText,
   Image as ImageIcon,
   MapPin,
+  Mic,
   Plus,
   Search,
   SendHorizontal,
@@ -21,6 +22,7 @@ export function AttachmentMenu({
   onClose,
   onPickPhotoVideo,
   onPickDocument,
+  onOpenVoiceRecorder,
   onOpenPollModal,
   onOpenLocationModal,
   onOpenContactModal,
@@ -29,6 +31,7 @@ export function AttachmentMenu({
   onClose: () => void;
   onPickPhotoVideo: () => void;
   onPickDocument: () => void;
+  onOpenVoiceRecorder?: () => void;
   onOpenPollModal: () => void;
   onOpenLocationModal: () => void;
   onOpenContactModal: () => void;
@@ -38,6 +41,9 @@ export function AttachmentMenu({
   const items = [
     { label: 'Photo or video', icon: ImageIcon, action: onPickPhotoVideo },
     { label: 'Document', icon: FileText, action: onPickDocument },
+    ...(onOpenVoiceRecorder
+      ? [{ label: 'Voice message', icon: Mic, action: onOpenVoiceRecorder }]
+      : []),
     { label: 'Create poll', icon: BarChart3, action: onOpenPollModal },
     { label: 'Share location', icon: MapPin, action: onOpenLocationModal },
     { label: 'Share contact', icon: UserRound, action: onOpenContactModal },

@@ -1,9 +1,15 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
-import { applyTheme, getInitialTheme } from './lib/theme.ts';
+import {
+  applyAccentTheme,
+  applyTheme,
+  getInitialAccentTheme,
+  getInitialTheme,
+} from './lib/theme.ts';
 import './index.css';
 
-// Synchronize initial Nordic Ink theme before first paint
+// Synchronize initial light/dark mode and accent theme before first paint
 applyTheme(getInitialTheme());
+applyAccentTheme(getInitialAccentTheme());
 
 createRoot(document.getElementById('root')!).render(<App />);

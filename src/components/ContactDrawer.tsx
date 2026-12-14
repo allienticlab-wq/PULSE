@@ -5,6 +5,9 @@ import {
   BellOff,
   Check,
   Copy,
+  Download,
+  FileJson,
+  FileText,
   Flag,
   Link2,
   Lock,
@@ -35,6 +38,7 @@ import {
   formatMessagePreview,
 } from '../lib/offlineQueue.ts';
 import { DISAPPEARING_TTL_OPTIONS } from '../lib/e2ee.ts';
+import type { TranscriptExportFormat } from '../lib/transcriptExport.ts';
 import { resolveThreadWallpaper } from '../lib/wallpapers.ts';
 import { Avatar } from './Avatar.tsx';
 
@@ -54,6 +58,7 @@ interface ContactDrawerProps {
   defaultWallpaper?: string;
   onOpenWallpaperPicker?: () => void;
   onChangeDisappearingTtl?: (conversationId: number, ttlSec: number) => Promise<void>;
+  onExportTranscript?: (conversationId: number, format: TranscriptExportFormat) => Promise<void>;
   onToggleBlockUser?: (userId: number, currentlyBlocked: boolean) => Promise<void>;
   onOpenReportModal?: () => void;
 }
@@ -74,6 +79,7 @@ export function ContactDrawer({
   defaultWallpaper,
   onOpenWallpaperPicker,
   onChangeDisappearingTtl,
+  onExportTranscript,
   onToggleBlockUser,
   onOpenReportModal,
 }: ContactDrawerProps) {
@@ -93,6 +99,7 @@ export function ContactDrawer({
   const [memberSearch, setMemberSearch] = useState('');
   const [searchResults, setSearchResults] = useState<UserProfile[]>([]);
   const [busyMemberId, setBusyMemberId] = useState<number | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<TranscriptExportFormat | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
 
   useEffect(() => {
@@ -100,6 +107,7 @@ export function ContactDrawer({
     setGroupDesc(conversation.description ?? '');
     setEditingGroup(false);
     setAddMemberOpen(false);
+    setExportingFormat(null);
     setActionNote(null);
   }, [conversation.id, conversation.title, conversation.description]);
 
@@ -235,6 +243,17 @@ export function ContactDrawer({
       }
     } finally {
       setBusyMemberId(null);
+    }
+  }
+
+  async function handleExport(format: TranscriptExportFormat) {
+    if (!onExportTranscript || exportingFormat) return;
+    setExportingFormat(format);
+    setActionNote(null);
+    try {
+      await onExportTranscript(conversation.id, format);
+    } finally {
+      setExportingFormat(null);
     }
   }
 
@@ -501,6 +520,44 @@ export function ContactDrawer({
                   </option>
                 ))}
               </select>
+            </div>
+          )}
+
+          {onExportTranscript && (
+            <div className="pt-2 space-y-2.5 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Download className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                <div className="min-w-0">
+                  <p className="font-medium text-slate-700 dark:text-slate-200">
+                    Export transcript
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    Download full history as JSON or text
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => handleExport('json')}
+                  aria-label="Export conversation transcript as JSON"
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#090E1A] hover:border-indigo-500 dark:hover:border-indigo-400 text-slate-700 dark:text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <FileJson className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span>{exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => handleExport('txt')}
+                  aria-label="Export conversation transcript as plain text"
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#090E1A] hover:border-indigo-500 dark:hover:border-indigo-400 text-slate-700 dark:text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <FileText className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span>{exportingFormat === 'txt' ? 'Exporting…' : 'Export TXT'}</span>
+                </button>
+              </div>
             </div>
           )}
         </div>

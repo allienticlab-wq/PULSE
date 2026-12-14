@@ -32,6 +32,28 @@ import {
   isValidWallpaperId,
   resolveThreadWallpaper,
 } from '../src/lib/wallpapers.ts';
+import {
+  ACCENT_THEMES,
+  DEFAULT_ACCENT_THEME_ID,
+  getAccentThemeById,
+  isValidAccentThemeId,
+} from '../src/lib/theme.ts';
+import {
+  buildConversationTranscript,
+  buildTranscriptFilename,
+  sanitizeTranscriptFilenameSlug,
+} from '../src/lib/transcriptExport.ts';
+import {
+  computeRmsLevel,
+  DEFAULT_VOICE_WAVEFORM,
+  extractWaveformFromMetadata,
+  normalizeBaseAudioMime,
+  pickSupportedAudioMimeType,
+  resampleWaveformBars,
+  resolveAudioDurationSec,
+  VOICE_WAVEFORM_BAR_COUNT,
+} from '../src/lib/voiceRecorder.ts';
+import type { ConversationSummaryDTO, MessageDTO, UserProfile } from '../src/shared/types.ts';
 
 test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth gates', async (t) => {
   const { httpServer, io } = createPulseServer();
@@ -150,20 +172,13 @@ test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth
   assert.equal(typeof publicCfg.appConfig?.maintenanceMode, 'boolean');
   assert.ok(Array.isArray(publicCfg.appConfig?.announcements));
 
-  // Android Digital Asset Links endpoint returns valid JSON array
-  const assetLinksRes = await fetch(`${baseUrl}/.well-known/assetlinks.json`);
-  assert.equal(assetLinksRes.status, 200);
-  assert.ok(assetLinksRes.headers.get('content-type')?.includes('application/json'));
-  const assetLinksJson = await assetLinksRes.json();
-  assert.ok(Array.isArray(assetLinksJson));
-
-  // Google Play Store required legal & account deletion pages
+  // Public web legal & account deletion pages
   for (const legalPath of ['/privacy-policy', '/terms', '/account-deletion']) {
     const legalRes = await fetch(`${baseUrl}${legalPath}`);
     assert.equal(legalRes.status, 200, `${legalPath} must return 200`);
     assert.ok(legalRes.headers.get('content-type')?.includes('text/html'));
     const html = await legalRes.text();
-    assert.ok(html.includes('in.xperiserv.pulse'));
+    assert.ok(html.includes('Pulse'));
   }
 
   // Self-service account deletion endpoint rejects unauthenticated callers
@@ -484,6 +499,307 @@ test('Admin security helpers: CSV formula neutralization and HTTP URL sanitizati
   );
   assert.throws(() => sanitizeHttpUrl('not-a-url'), /http:\/\/ or https:\/\//);
   assert.equal(sanitizeHttpUrl(''), '');
+});
+
+test('Pulse accent color themes: curated presets beyond Nordic Ink, validation, and fallback', () => {
+  assert.equal(DEFAULT_ACCENT_THEME_ID, 'nordic-ink');
+  assert.ok(ACCENT_THEMES.length >= 6, 'Should provide multiple curated accent themes beyond Nordic Ink');
+  assert.equal(ACCENT_THEMES[0].id, 'nordic-ink');
+  assert.equal(ACCENT_THEMES[0].isDefault, true);
+
+  for (const preset of ACCENT_THEMES) {
+    assert.equal(isValidAccentThemeId(preset.id), true);
+    assert.match(preset.themeColorLight, /^#[0-9A-Fa-f]{6}$/);
+    assert.match(preset.themeColorDark, /^#[0-9A-Fa-f]{6}$/);
+    assert.equal(getAccentThemeById(preset.id).id, preset.id);
+  }
+
+  assert.equal(isValidAccentThemeId('fjord-teal'), true);
+  assert.equal(isValidAccentThemeId('invalid-theme'), false);
+  assert.equal(isValidAccentThemeId(null), false);
+  assert.equal(getAccentThemeById('invalid-theme').id, DEFAULT_ACCENT_THEME_ID);
+  assert.equal(getAccentThemeById(undefined).id, DEFAULT_ACCENT_THEME_ID);
+});
+
+test('Pulse transcript export: JSON and plain text formatting, sanitization, and message types', () => {
+  const exportedAt = new Date('2026-12-13T18:30:00.000Z');
+  assert.equal(sanitizeTranscriptFilenameSlug('Maya Lindqvist / Design!'), 'maya-lindqvist-design');
+  assert.equal(sanitizeTranscriptFilenameSlug('   '), 'conversation');
+  assert.equal(
+    buildTranscriptFilename('Maya Lindqvist', 'json', exportedAt),
+    'pulse-maya-lindqvist-2026-12-13.json',
+  );
+  assert.equal(
+    buildTranscriptFilename('Maya Lindqvist', 'txt', exportedAt),
+    'pulse-maya-lindqvist-2026-12-13.txt',
+  );
+
+  const exporter: UserProfile = {
+    id: 1,
+    uid: 'uid-alex',
+    email: 'alex@example.com',
+    displayName: 'Alex Mercer',
+    username: 'alex',
+    phone: null,
+    bio: '',
+    avatarUrl: null,
+    showLastSeen: true,
+    showReadReceipts: true,
+    locale: 'en',
+    onboarded: true,
+    lastSeenAt: exportedAt.toISOString(),
+  };
+
+  const conversation: ConversationSummaryDTO = {
+    id: 77,
+    type: 'dm',
+    title: 'Maya Lindqvist',
+    description: '',
+    avatarUrl: null,
+    communityId: null,
+    disappearingTtlSec: 0,
+    chatWallpaper: null,
+    myRole: 'member',
+    memberCount: 2,
+    members: [
+      {
+        userId: 1,
+        displayName: 'Alex Mercer',
+        username: 'alex',
+        avatarUrl: null,
+        role: 'member',
+        online: true,
+        joinedAt: exportedAt.toISOString(),
+      },
+      {
+        userId: 2,
+        displayName: 'Maya Lindqvist',
+        username: 'maya',
+        avatarUrl: null,
+        role: 'member',
+        online: false,
+        joinedAt: exportedAt.toISOString(),
+      },
+    ],
+    pinnedAt: null,
+    mutedUntil: null,
+    draftText: '',
+    unreadCount: 0,
+    lastMessage: null,
+    lastMessageAt: '2026-12-13T18:05:00.000Z',
+    otherUser: null,
+    pinnedMessages: [],
+  };
+
+  const messages: MessageDTO[] = [
+    // Unsent optimistic message (negative ID) should be excluded
+    {
+      id: -1,
+      conversationId: 77,
+      senderId: 1,
+      senderName: 'Alex Mercer',
+      senderAvatarUrl: null,
+      clientMsgId: 'tmp-1',
+      type: 'text',
+      body: 'Unsent draft',
+      metadata: null,
+      mentions: [],
+      attachment: null,
+      poll: null,
+      replyToId: null,
+      forwardedFromId: null,
+      editedAt: null,
+      deletedForEveryoneAt: null,
+      status: 'sending',
+      isForwarded: false,
+      isPinned: false,
+      isStarred: false,
+      replyTo: null,
+      reactions: [],
+      createdAt: '2026-12-13T18:10:00.000Z',
+    },
+    // Out-of-order timestamps to confirm chronological sorting
+    {
+      id: 12,
+      conversationId: 77,
+      senderId: 1,
+      senderName: 'Alex Mercer',
+      senderAvatarUrl: null,
+      clientMsgId: 'c-12',
+      type: 'image',
+      body: 'Deck draft',
+      metadata: null,
+      mentions: [],
+      poll: null,
+      replyToId: 11,
+      forwardedFromId: null,
+      deletedForEveryoneAt: null,
+      status: 'read',
+      isForwarded: false,
+      isPinned: false,
+      isStarred: true,
+      replyTo: {
+        id: 11,
+        senderId: 2,
+        senderName: 'Maya Lindqvist',
+        type: 'text',
+        body: 'Ready for review?',
+        deletedForEveryoneAt: null,
+      },
+      attachment: {
+        id: 1,
+        uploadId: 'att-1',
+        fileName: 'wireframe.png',
+        mimeType: 'image/png',
+        byteSize: 24500,
+        width: 1200,
+        height: 800,
+        durationMs: null,
+        status: 'ready',
+        url: '/api/media/att-1',
+      },
+      reactions: [{ emoji: '🔥', userId: 2, userName: 'Maya Lindqvist' }],
+      editedAt: '2026-12-13T18:03:00.000Z',
+      createdAt: '2026-12-13T18:02:00.000Z',
+    },
+    {
+      id: 11,
+      conversationId: 77,
+      senderId: 2,
+      senderName: 'Maya Lindqvist',
+      senderAvatarUrl: null,
+      clientMsgId: 'c-11',
+      type: 'text',
+      body: 'Ready for review?',
+      encrypted: true,
+      metadata: null,
+      mentions: [],
+      attachment: null,
+      poll: null,
+      replyToId: null,
+      forwardedFromId: null,
+      editedAt: null,
+      deletedForEveryoneAt: null,
+      status: 'read',
+      isForwarded: false,
+      isPinned: false,
+      isStarred: false,
+      replyTo: null,
+      reactions: [],
+      createdAt: '2026-12-13T18:00:00.000Z',
+    },
+    {
+      id: 13,
+      conversationId: 77,
+      senderId: 2,
+      senderName: 'Maya Lindqvist',
+      senderAvatarUrl: null,
+      clientMsgId: 'c-13',
+      type: 'text',
+      body: 'Secret removed',
+      metadata: null,
+      mentions: [],
+      attachment: null,
+      poll: null,
+      replyToId: null,
+      forwardedFromId: null,
+      editedAt: null,
+      status: 'read',
+      isForwarded: false,
+      isPinned: false,
+      isStarred: false,
+      replyTo: null,
+      reactions: [],
+      deletedForEveryoneAt: '2026-12-13T18:04:00.000Z',
+      createdAt: '2026-12-13T18:03:30.000Z',
+    },
+  ];
+
+  const jsonExport = buildConversationTranscript('json', conversation, messages, exporter, exportedAt);
+  assert.equal(jsonExport.messageCount, 3);
+  assert.equal(jsonExport.filename, 'pulse-maya-lindqvist-2026-12-13.json');
+  const parsed = JSON.parse(jsonExport.content);
+  assert.equal(parsed.schema, 'pulse.transcript.v1');
+  assert.equal(parsed.conversation.title, 'Maya Lindqvist');
+  assert.deepEqual(
+    parsed.messages.map((m: { id: number }) => m.id),
+    [11, 12, 13],
+  );
+  assert.equal(parsed.messages[1].attachment.fileName, 'wireframe.png');
+  assert.equal(parsed.messages[2].deleted, true);
+  assert.equal(parsed.messages[2].body, 'This message was deleted');
+
+  const txtExport = buildConversationTranscript('txt', conversation, messages, exporter, exportedAt);
+  assert.equal(txtExport.messageCount, 3);
+  assert.equal(txtExport.filename, 'pulse-maya-lindqvist-2026-12-13.txt');
+  assert.ok(txtExport.content.includes('Conversation: Maya Lindqvist (Direct Message)'));
+  assert.ok(txtExport.content.includes('--- 2026-12-13 ---'));
+  assert.ok(txtExport.content.includes('[18:00:00] Maya Lindqvist: Ready for review?'));
+  assert.ok(txtExport.content.includes('[Photo: wireframe.png] Deck draft'));
+  assert.ok(txtExport.content.includes('(edited)'));
+  assert.ok(txtExport.content.includes('[🔥 Maya Lindqvist]'));
+  assert.ok(txtExport.content.includes('[This message was deleted]'));
+  assert.ok(!txtExport.content.includes('Unsent draft'));
+  assert.ok(!txtExport.content.includes('Secret removed'));
+});
+
+test('Pulse voice recorder: MIME selection, RMS metering, waveform resampling, and WebM duration fallback', () => {
+  // 1. Picks highest-priority supported audio format and falls back cleanly
+  const opusWebm = pickSupportedAudioMimeType((mime) => mime === 'audio/webm;codecs=opus');
+  assert.equal(opusWebm.mimeType, 'audio/webm;codecs=opus');
+  assert.equal(opusWebm.baseMimeType, 'audio/webm');
+  assert.equal(opusWebm.extension, 'webm');
+
+  const safariMp4 = pickSupportedAudioMimeType((mime) => mime === 'audio/mp4');
+  assert.equal(safariMp4.mimeType, 'audio/mp4');
+  assert.equal(safariMp4.extension, 'm4a');
+
+  const fallback = pickSupportedAudioMimeType(() => false);
+  assert.equal(fallback.mimeType, '');
+  assert.equal(fallback.baseMimeType, 'audio/webm');
+
+  // 2. Normalizes codec-parameterized MIME strings for server upload validation
+  assert.deepEqual(normalizeBaseAudioMime('audio/webm;codecs=opus'), {
+    baseMimeType: 'audio/webm',
+    extension: 'webm',
+  });
+  assert.deepEqual(normalizeBaseAudioMime('audio/mp4; codecs=mp4a.40.2'), {
+    baseMimeType: 'audio/mp4',
+    extension: 'm4a',
+  });
+  assert.deepEqual(normalizeBaseAudioMime('audio/ogg;codecs=opus'), {
+    baseMimeType: 'audio/ogg',
+    extension: 'ogg',
+  });
+  assert.equal(isAllowedMimeType('audio/webm'), true);
+  assert.equal(isAllowedMimeType('audio/mp4'), true);
+  assert.equal(isAllowedMimeType('audio/ogg'), true);
+
+  // 3. Perceptual RMS amplitude returns floor for silence and strong signal for loud audio
+  const silence = new Uint8Array(64).fill(128);
+  assert.equal(computeRmsLevel(silence), 0.08);
+  const loud = new Uint8Array(64).map((_, i) => (i % 2 === 0 ? 255 : 0));
+  assert.ok(computeRmsLevel(loud) > 0.9, 'Expected loud waveform to approach peak amplitude');
+
+  // 4. Waveform resampling produces fixed bar count clamped to [14..100]
+  const resampled = resampleWaveformBars([0.02, 0.3, 0.85, 1.5, 0.4, 0.1], VOICE_WAVEFORM_BAR_COUNT);
+  assert.equal(resampled.length, VOICE_WAVEFORM_BAR_COUNT);
+  for (const bar of resampled) {
+    assert.ok(bar >= 14 && bar <= 100, `Bar height ${bar} out of bounds`);
+  }
+  assert.deepEqual(resampleWaveformBars([], 12).length, 12);
+
+  // 5. Guards against Chrome MediaRecorder WebM Infinity / NaN duration bugs
+  assert.equal(resolveAudioDurationSec(Number.POSITIVE_INFINITY, 6400), 6.4);
+  assert.equal(resolveAudioDurationSec(Number.NaN, 3250), 3.25);
+  assert.equal(resolveAudioDurationSec(0, 5000), 5);
+  assert.equal(resolveAudioDurationSec(12.5, 5000), 12.5);
+  assert.equal(resolveAudioDurationSec(Number.POSITIVE_INFINITY, null), 0);
+
+  // 6. Persisted metadata waveform extraction validates & clamps values cleanly
+  assert.deepEqual(extractWaveformFromMetadata({ waveform: [5, 45.6, 120, 62] }), [14, 46, 100, 62]);
+  assert.deepEqual(extractWaveformFromMetadata(null), [...DEFAULT_VOICE_WAVEFORM]);
+  assert.deepEqual(extractWaveformFromMetadata({ waveform: [50] }), [...DEFAULT_VOICE_WAVEFORM]);
 });
 
 

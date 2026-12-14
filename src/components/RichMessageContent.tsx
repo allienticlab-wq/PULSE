@@ -23,6 +23,10 @@ import {
   formatFileSize,
 } from '../lib/mediaUpload.ts';
 import { findStickerOrGif } from '../lib/stickers.ts';
+import {
+  extractWaveformFromMetadata,
+  resolveAudioDurationSec,
+} from '../lib/voiceRecorder.ts';
 import { Avatar } from './Avatar.tsx';
 
 interface RichMessageContentProps {
@@ -55,13 +59,17 @@ function useAuthBlobUrl(apiUrl?: string | null) {
   return { blobUrl, failed };
 }
 
+const VOICE_PLAYBACK_RATES = [1, 1.5, 2] as const;
+
 function VoiceNotePlayer({
   url,
   durationMs,
+  waveform,
   isOwn,
 }: {
   url: string;
   durationMs: number | null;
+  waveform: number[];
   isOwn: boolean;
 }) {
   const { blobUrl, failed } = useAuthBlobUrl(url);
@@ -70,8 +78,12 @@ function VoiceNotePlayer({
   const [progress, setProgress] = useState(0);
   const [currentMs, setCurrentMs] = useState(0);
   const [totalMs, setTotalMs] = useState(durationMs ?? 0);
+  const [rateIndex, setRateIndex] = useState(0);
 
-  const bars = [28, 52, 76, 40, 88, 62, 46, 94, 70, 38, 82, 58, 44, 74, 50, 34, 66, 80, 42, 30];
+  const bars = waveform;
+  const svgWidth = bars.length * 6 - 2;
+  const svgHeight = 28;
+  const activeRate = VOICE_PLAYBACK_RATES[rateIndex];
 
   function togglePlay() {
     const audio = audioRef.current;
@@ -80,25 +92,56 @@ function VoiceNotePlayer({
       audio.pause();
       setPlaying(false);
     } else {
-      audio.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+      audio.playbackRate = activeRate;
+      audio
+        .play()
+        .then(() => setPlaying(true))
+        .catch(() => setPlaying(false));
+    }
+  }
+
+  function handleCycleRate() {
+    const nextIdx = (rateIndex + 1) % VOICE_PLAYBACK_RATES.length;
+    setRateIndex(nextIdx);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = VOICE_PLAYBACK_RATES[nextIdx];
+    }
+  }
+
+  function handleScrub(e: React.MouseEvent<HTMLButtonElement>) {
+    const audio = audioRef.current;
+    if (!audio || !blobUrl) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const totalSec = resolveAudioDurationSec(audio.duration, totalMs || durationMs);
+    if (totalSec > 0) {
+      audio.currentTime = ratio * totalSec;
+      setProgress(ratio);
+      setCurrentMs(Math.round(ratio * totalSec * 1000));
     }
   }
 
   return (
-    <div className="min-w-[220px] sm:min-w-[250px] py-1">
+    <div className="min-w-[232px] sm:min-w-[268px] py-1">
       {blobUrl && (
         <audio
           ref={audioRef}
           src={blobUrl}
+          preload="metadata"
           onLoadedMetadata={(e) => {
-            const dur = e.currentTarget.duration;
-            if (Number.isFinite(dur) && dur > 0) setTotalMs(Math.round(dur * 1000));
+            const dur = resolveAudioDurationSec(e.currentTarget.duration, durationMs);
+            if (dur > 0) setTotalMs(Math.round(dur * 1000));
+          }}
+          onDurationChange={(e) => {
+            const dur = resolveAudioDurationSec(e.currentTarget.duration, durationMs);
+            if (dur > 0) setTotalMs(Math.round(dur * 1000));
           }}
           onTimeUpdate={(e) => {
             const cur = e.currentTarget.currentTime;
-            const dur = e.currentTarget.duration || (totalMs / 1000) || 1;
+            const dur = resolveAudioDurationSec(e.currentTarget.duration, totalMs || durationMs);
             setCurrentMs(Math.round(cur * 1000));
-            setProgress(Math.min(1, cur / dur));
+            setProgress(dur > 0 ? Math.min(1, cur / dur) : 0);
           }}
           onEnded={() => {
             setPlaying(false);
@@ -108,7 +151,7 @@ function VoiceNotePlayer({
         />
       )}
 
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2.5">
         <button
           type="button"
           onClick={togglePlay}
@@ -124,33 +167,76 @@ function VoiceNotePlayer({
         </button>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-[3px] h-7">
-            {bars.map((height, idx) => {
-              const filled = idx / bars.length <= progress;
-              return (
-                <span
-                  key={idx}
-                  style={{ height: `${Math.max(22, height)}%` }}
-                  className={`flex-1 rounded-full transition-colors ${
-                    filled
-                      ? isOwn
-                        ? 'bg-white'
-                        : 'bg-indigo-600 dark:bg-indigo-400'
-                      : isOwn
-                        ? 'bg-white/35'
-                        : 'bg-slate-300 dark:bg-slate-700'
-                  }`}
-                />
-              );
-            })}
-          </div>
+          <button
+            type="button"
+            onClick={handleScrub}
+            disabled={!blobUrl || failed}
+            className="w-full h-7 flex items-center cursor-pointer disabled:cursor-default focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded-sm"
+            aria-label="Seek voice note playback"
+          >
+            <svg
+              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+              preserveAspectRatio="none"
+              className="w-full h-7"
+              aria-hidden="true"
+            >
+              {bars.map((height, idx) => {
+                const barH = Math.max(4, Math.round((Math.max(18, height) / 100) * svgHeight));
+                const y = Math.round((svgHeight - barH) / 2);
+                const filled =
+                  progress > 0 && idx / Math.max(1, bars.length - 1) <= progress;
+                return (
+                  <rect
+                    key={idx}
+                    x={idx * 6}
+                    y={y}
+                    width={3.5}
+                    height={barH}
+                    rx={1.75}
+                    className={
+                      filled
+                        ? isOwn
+                          ? 'fill-white transition-colors'
+                          : 'fill-indigo-600 dark:fill-indigo-400 transition-colors'
+                        : isOwn
+                          ? 'fill-white/35 transition-colors'
+                          : 'fill-slate-300 dark:fill-slate-600 transition-colors'
+                    }
+                  />
+                );
+              })}
+            </svg>
+          </button>
+
           <div
-            className={`mt-1 flex items-center justify-between text-[11px] font-mono tabular-nums ${
-              isOwn ? 'text-indigo-100/80' : 'text-slate-500 dark:text-slate-400'
+            className={`mt-1 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums ${
+              isOwn ? 'text-indigo-100/85' : 'text-slate-500 dark:text-slate-400'
             }`}
           >
-            <span>{playing ? formatDurationMs(currentMs) : formatDurationMs(totalMs)}</span>
-            <span>{failed ? 'Audio unavailable' : 'Voice note'}</span>
+            <span>
+              {playing || currentMs > 0
+                ? `${formatDurationMs(currentMs)}${totalMs > 0 ? ` / ${formatDurationMs(totalMs)}` : ''}`
+                : formatDurationMs(totalMs)}
+            </span>
+
+            {failed ? (
+              <span>Audio unavailable</span>
+            ) : (
+              <button
+                type="button"
+                onClick={handleCycleRate}
+                disabled={!blobUrl}
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold tabular-nums transition-colors cursor-pointer disabled:opacity-50 ${
+                  isOwn
+                    ? 'bg-white/15 hover:bg-white/25 text-white'
+                    : 'bg-slate-200/80 dark:bg-slate-800 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 text-slate-700 dark:text-slate-200'
+                }`}
+                aria-label={`Playback speed ${activeRate}x`}
+                title="Change playback speed"
+              >
+                {activeRate}×
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -260,6 +346,7 @@ export function RichMessageContent({
       <VoiceNotePlayer
         url={message.attachment.url}
         durationMs={message.attachment.durationMs}
+        waveform={extractWaveformFromMetadata(message.metadata)}
         isOwn={isOwn}
       />
     );

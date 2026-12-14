@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { CallSessionDTO, IceServerConfigDTO, UserProfile } from '../shared/types.ts';
 import { authFetch } from '../lib/firebase.ts';
-import { connectPulseSocket, getPulseSocket } from '../lib/socket.ts';
+import { ensureSocketConnected } from '../lib/socket.ts';
 import {
   formatCallTimer,
   PulseWebRTCManager,
@@ -31,47 +31,73 @@ import { Avatar } from './Avatar.tsx';
 
 function StreamVideo({
   stream,
+  streamVersion = 0,
   muted,
   mirrored,
   className,
 }: {
   stream: MediaStream | null;
+  streamVersion?: number;
   muted?: boolean;
   mirrored?: boolean;
   className?: string;
 }) {
   const ref = useRef<HTMLVideoElement | null>(null);
 
+  // Clean up srcObject only when the video element actually unmounts
+  useEffect(() => {
+    return () => {
+      if (ref.current) {
+        ref.current.srcObject = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
+
+    // Explicitly mirror muted property for Safari/WebKit autoplay compliance
+    el.muted = Boolean(muted);
+    el.playsInline = true;
 
     const tryPlay = () => {
       if (el.srcObject !== stream) {
         el.srcObject = stream;
       }
-      if (stream) {
+      if (stream && stream.getVideoTracks().some((t) => t.readyState === 'live')) {
         el.play().catch(() => {});
       }
     };
 
     tryPlay();
 
-    const onLoadedMetadata = () => {
+    const onReadyToPlay = () => {
       el.play().catch(() => {});
     };
 
-    el.addEventListener('loadedmetadata', onLoadedMetadata);
-    stream?.addEventListener('addtrack', tryPlay);
+    const onAddTrack = (event: MediaStreamTrackEvent) => {
+      if (event.track.kind === 'video') {
+        event.track.addEventListener('unmute', tryPlay);
+      }
+      tryPlay();
+    };
+
+    el.addEventListener('loadedmetadata', onReadyToPlay);
+    el.addEventListener('canplay', onReadyToPlay);
+    stream?.addEventListener('addtrack', onAddTrack);
+    stream?.addEventListener('removetrack', tryPlay);
     const tracks = stream?.getVideoTracks() ?? [];
     tracks.forEach((t) => t.addEventListener('unmute', tryPlay));
 
     return () => {
-      el.removeEventListener('loadedmetadata', onLoadedMetadata);
-      stream?.removeEventListener('addtrack', tryPlay);
+      el.removeEventListener('loadedmetadata', onReadyToPlay);
+      el.removeEventListener('canplay', onReadyToPlay);
+      stream?.removeEventListener('addtrack', onAddTrack);
+      stream?.removeEventListener('removetrack', tryPlay);
       tracks.forEach((t) => t.removeEventListener('unmute', tryPlay));
     };
-  }, [stream]);
+  }, [stream, streamVersion, muted]);
 
   return (
     <video
@@ -86,16 +112,31 @@ function StreamVideo({
 
 function StreamAudio({
   stream,
+  streamVersion = 0,
   unlockTick,
   onAutoplayBlocked,
+  onPlaying,
 }: {
   stream: MediaStream | null;
+  streamVersion?: number;
   unlockTick: number;
   onAutoplayBlocked?: () => void;
+  onPlaying?: () => void;
 }) {
   const ref = useRef<HTMLAudioElement | null>(null);
   const onBlockedRef = useRef(onAutoplayBlocked);
   onBlockedRef.current = onAutoplayBlocked;
+  const onPlayingRef = useRef(onPlaying);
+  onPlayingRef.current = onPlaying;
+
+  // Release audio pipeline only on component unmount
+  useEffect(() => {
+    return () => {
+      if (ref.current) {
+        ref.current.srcObject = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const el = ref.current;
@@ -105,12 +146,20 @@ function StreamAudio({
       if (el.srcObject !== stream) {
         el.srcObject = stream;
       }
-      if (stream && stream.getAudioTracks().length > 0) {
+      if (stream && stream.getAudioTracks().some((t) => t.readyState === 'live')) {
         el.volume = 1;
         el.muted = false;
-        el.play().catch(() => {
-          onBlockedRef.current?.();
-        });
+        el.play()
+          .then(() => {
+            onPlayingRef.current?.();
+          })
+          .catch((err: unknown) => {
+            const name = err instanceof DOMException || err instanceof Error ? err.name : '';
+            // Only flag autoplay-blocked on genuine NotAllowedError (ignore transient AbortError during stream updates)
+            if (name === 'NotAllowedError') {
+              onBlockedRef.current?.();
+            }
+          });
       }
     };
 
@@ -123,17 +172,24 @@ function StreamAudio({
       tryPlay();
     };
 
+    el.addEventListener('loadedmetadata', tryPlay);
+    el.addEventListener('canplay', tryPlay);
     stream?.addEventListener('addtrack', onAddTrack);
+    stream?.addEventListener('removetrack', tryPlay);
     const tracks = stream?.getAudioTracks() ?? [];
     tracks.forEach((t) => t.addEventListener('unmute', tryPlay));
 
     return () => {
+      el.removeEventListener('loadedmetadata', tryPlay);
+      el.removeEventListener('canplay', tryPlay);
       stream?.removeEventListener('addtrack', onAddTrack);
+      stream?.removeEventListener('removetrack', tryPlay);
       tracks.forEach((t) => t.removeEventListener('unmute', tryPlay));
     };
-  }, [stream, unlockTick]);
+  }, [stream, streamVersion, unlockTick]);
 
-  return <audio ref={ref} autoPlay playsInline className="hidden" />;
+  // Use sr-only instead of display:none (className="hidden") so iOS Safari and Android Chrome never suspend call audio
+  return <audio ref={ref} autoPlay playsInline className="sr-only" />;
 }
 
 export function IncomingCallModal({
@@ -151,7 +207,7 @@ export function IncomingCallModal({
   }, [call.id]);
 
   return (
-    <div className="fixed inset-x-4 top-4 sm:inset-x-auto sm:right-5 sm:top-5 z-50 sm:w-[360px] rounded-2xl bg-[#0F172A] text-white border border-slate-700/80 shadow-2xl p-5">
+    <div className="fixed inset-x-4 top-[max(1rem,var(--safe-top))] sm:inset-x-auto sm:right-5 sm:top-5 z-50 sm:w-[360px] rounded-2xl bg-[#0F172A] text-white border border-slate-700/80 shadow-2xl p-5">
       <div className="flex items-center gap-3.5">
         <Avatar
           name={call.conversationTitle}
@@ -221,6 +277,7 @@ export function ActiveCallStudio({
   const [audioUnlockTick, setAudioUnlockTick] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [ending, setEnding] = useState(false);
+  const [bootRetryTick, setBootRetryTick] = useState(0);
 
   const managerRef = useRef<PulseWebRTCManager | null>(null);
   const initialVideoRef = useRef(initialVideo);
@@ -244,14 +301,18 @@ export function ActiveCallStudio({
     let active = true;
 
     async function boot() {
-      let socket = getPulseSocket();
-      if (!socket || !socket.connected) {
-        try {
-          socket = await connectPulseSocket();
-        } catch {
-          if (active) setNotice('Signaling connection unavailable — tap Reconnect to retry.');
-          return;
+      let socket;
+      try {
+        socket = await ensureSocketConnected(8000);
+      } catch (err) {
+        if (active) {
+          setNotice(
+            err instanceof Error
+              ? err.message
+              : 'Signaling connection unavailable — tap Reconnect to retry.',
+          );
         }
+        return;
       }
       if (!active || !socket) return;
 
@@ -314,7 +375,7 @@ export function ActiveCallStudio({
       managerRef.current?.destroy();
       managerRef.current = null;
     };
-  }, [call.id, currentUser.id]);
+  }, [call.id, currentUser.id, bootRetryTick]);
 
   async function handleToggleMute() {
     const next = !muted;
@@ -358,12 +419,18 @@ export function ActiveCallStudio({
     call.participants.filter((p) => p.status === 'joined').length,
   );
   const screenSharePeer = remotePeers.find((p) => p.screenSharing);
+  const isPeerConnected = (peer: RemotePeerState) =>
+    peer.iceConnectionState === 'connected' ||
+    peer.iceConnectionState === 'completed' ||
+    peer.connectionState === 'connected';
   const hasRemoteVideo = (peer: RemotePeerState) => {
-    const videoTracks = peer.stream?.getVideoTracks().filter((t) => t.readyState === 'live') ?? [];
-    if (videoTracks.length === 0) return false;
-    return peer.videoEnabled || peer.screenSharing || videoTracks.some((t) => !t.muted);
+    if (!peer.videoEnabled && !peer.screenSharing) return false;
+    const source = peer.videoStream ?? peer.stream;
+    const videoTracks = source?.getVideoTracks().filter((t) => t.readyState === 'live') ?? [];
+    return videoTracks.length > 0;
   };
 
+  const anyPeerConnected = remotePeers.some(isPeerConnected);
   const networkLabel =
     networkQuality === 'reconnecting'
       ? 'Reconnecting…'
@@ -373,76 +440,11 @@ export function ActiveCallStudio({
           ? `Fair${rttMs ? ` · ${rttMs}ms` : ''}`
           : rttMs !== null
             ? `HD · ${rttMs}ms`
-            : call.status === 'active' || remotePeers.length > 0
+            : anyPeerConnected
               ? 'Connected'
-              : 'Ringing…';
-
-  // Minimized floating bar (keeps audio/video WebRTC streams live while browsing chats)
-  if (minimized) {
-    return (
-      <>
-        {remotePeers.map((peer) => (
-          <StreamAudio
-            key={peer.userId}
-            stream={peer.stream}
-            unlockTick={audioUnlockTick}
-            onAutoplayBlocked={() => setAudioBlocked(true)}
-          />
-        ))}
-        <div className="fixed bottom-20 lg:bottom-5 right-4 z-50 w-[310px] rounded-2xl bg-[#0F172A] text-white border border-slate-700 shadow-2xl px-4 py-3 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => setMinimized(false)}
-            className="flex items-center gap-2.5 min-w-0 text-left flex-1 cursor-pointer"
-          >
-            <Avatar
-              name={call.conversationTitle}
-              src={call.conversationAvatarUrl}
-              size="sm"
-              isGroup={call.isGroup}
-            />
-            <div className="min-w-0">
-              <p className="text-xs font-display font-semibold truncate">
-                {call.conversationTitle}
-              </p>
-              <p className="text-[11px] font-mono tabular-nums text-emerald-400">
-                {formatCallTimer(elapsedSec)} · {networkLabel}
-              </p>
-            </div>
-          </button>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={handleToggleMute}
-              className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
-                muted ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-800 hover:bg-slate-700 text-white'
-              }`}
-              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-            >
-              {muted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => setMinimized(false)}
-              className="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-white flex items-center justify-center cursor-pointer"
-              aria-label="Expand call"
-            >
-              <Maximize2 className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={handleHangup}
-              className="w-9 h-9 rounded-xl bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center cursor-pointer"
-              aria-label="End call"
-            >
-              <PhoneOff className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      </>
-    );
-  }
+              : call.status === 'active' || remotePeers.length > 0
+                ? 'Connecting…'
+                : 'Ringing…';
 
   const totalTiles = remotePeers.length + 1;
   const gridColsClass =
@@ -454,20 +456,106 @@ export function ActiveCallStudio({
           ? 'grid-cols-1 sm:grid-cols-2 max-w-5xl'
           : 'grid-cols-2 lg:grid-cols-3 max-w-6xl';
 
+  const anyPeerConnecting = remotePeers.some((p) => !isPeerConnected(p));
+  const showReconnectButton =
+    networkQuality === 'weak' ||
+    networkQuality === 'reconnecting' ||
+    !managerRef.current ||
+    (anyPeerConnecting && elapsedSec >= 4) ||
+    Boolean(notice);
+
+  const handleManualReconnect = () => {
+    setNotice(null);
+    if (!managerRef.current) {
+      setBootRetryTick((n) => n + 1);
+    } else {
+      managerRef.current.triggerIceRestartAll();
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 bg-[#090E1A] text-[#F8FAFC] flex flex-col">
-      {/* Remote audio playback elements */}
+    <>
+      {/* Persistent audio elements stay mounted across minimized/expanded toggles so call audio never drops */}
       {remotePeers.map((peer) => (
         <StreamAudio
           key={peer.userId}
-          stream={peer.stream}
+          stream={peer.audioStream ?? peer.stream}
+          streamVersion={peer.streamVersion}
           unlockTick={audioUnlockTick}
           onAutoplayBlocked={() => setAudioBlocked(true)}
+          onPlaying={() => setAudioBlocked(false)}
         />
       ))}
 
+      {minimized ? (
+        <div className="fixed bottom-20 lg:bottom-5 right-4 z-50 w-[310px] rounded-2xl bg-[#0F172A] text-white border border-slate-700 shadow-2xl px-4 py-3 flex flex-col gap-2">
+          {audioBlocked && (
+            <button
+              type="button"
+              onClick={handleUnlockAudio}
+              className="w-full px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              <span>Tap to enable call audio</span>
+            </button>
+          )}
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setMinimized(false)}
+              className="flex items-center gap-2.5 min-w-0 text-left flex-1 cursor-pointer"
+            >
+              <Avatar
+                name={call.conversationTitle}
+                src={call.conversationAvatarUrl}
+                size="sm"
+                isGroup={call.isGroup}
+              />
+              <div className="min-w-0">
+                <p className="text-xs font-display font-semibold truncate">
+                  {call.conversationTitle}
+                </p>
+                <p className="text-[11px] font-mono tabular-nums text-emerald-400">
+                  {formatCallTimer(elapsedSec)} · {networkLabel}
+                </p>
+              </div>
+            </button>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
+                  muted ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-800 hover:bg-slate-700 text-white'
+                }`}
+                aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+              >
+                {muted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMinimized(false)}
+                className="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-white flex items-center justify-center cursor-pointer"
+                aria-label="Expand call"
+              >
+                <Maximize2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleHangup}
+                className="w-9 h-9 rounded-xl bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center cursor-pointer"
+                aria-label="End call"
+              >
+                <PhoneOff className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="fixed inset-0 z-50 h-[var(--app-height,100dvh)] bg-[#090E1A] text-[#F8FAFC] flex flex-col">
+
       {/* Top Call Bar */}
-      <header className="h-16 px-4 sm:px-6 border-b border-slate-800/80 flex items-center justify-between gap-3 shrink-0">
+      <header className="min-h-16 pt-[var(--safe-top)] px-4 sm:px-6 border-b border-slate-800/80 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           <Avatar
             name={call.conversationTitle}
@@ -506,15 +594,15 @@ export function ActiveCallStudio({
             <span className="hidden sm:inline">{networkLabel}</span>
           </div>
 
-          {(networkQuality === 'weak' || networkQuality === 'reconnecting') && (
+          {showReconnectButton && (
             <button
               type="button"
-              onClick={() => managerRef.current?.triggerIceRestartAll()}
+              onClick={handleManualReconnect}
               className="min-h-[38px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              title="Force ICE reconnect"
+              title="Reconnect call media"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Reconnect</span>
+              <span>Reconnect</span>
             </button>
           )}
 
@@ -584,7 +672,8 @@ export function ActiveCallStudio({
             {/* Screen Share Spotlight */}
             <div className="flex-1 min-h-[300px] rounded-2xl bg-[#111827] border border-slate-800 overflow-hidden relative flex items-center justify-center">
               <StreamVideo
-                stream={screenSharePeer.stream}
+                stream={screenSharePeer.videoStream ?? screenSharePeer.stream}
+                streamVersion={screenSharePeer.streamVersion}
                 muted
                 className="w-full h-full object-contain bg-black"
               />
@@ -633,9 +722,11 @@ export function ActiveCallStudio({
                   {call.conversationTitle}
                 </h3>
                 <p className="mt-1 text-xs text-slate-400">
-                  {call.isGroup
-                    ? 'Waiting for group members to join…'
-                    : 'Ringing… waiting for answer'}
+                  {call.status === 'active'
+                    ? 'Connecting media…'
+                    : call.isGroup
+                      ? 'Waiting for group members to join…'
+                      : 'Ringing… waiting for answer'}
                 </p>
               </div>
             )}
@@ -647,13 +738,21 @@ export function ActiveCallStudio({
                 className="aspect-video min-h-[240px] rounded-2xl bg-[#111827] border border-slate-800 overflow-hidden relative flex flex-col items-center justify-center"
               >
                 {hasRemoteVideo(peer) ? (
-                  <StreamVideo stream={peer.stream} muted />
+                  <StreamVideo
+                    stream={peer.videoStream ?? peer.stream}
+                    streamVersion={peer.streamVersion}
+                    muted
+                  />
                 ) : (
                   <div className="flex flex-col items-center justify-center p-6">
                     <Avatar name={peer.displayName} src={peer.avatarUrl} size="xl" />
                     <p className="mt-3 font-display font-semibold text-base">{peer.displayName}</p>
                     <p className="mt-0.5 text-xs text-slate-400">
-                      {peer.reconnecting ? 'Reconnecting…' : 'Voice connected'}
+                      {peer.reconnecting
+                        ? 'Reconnecting…'
+                        : isPeerConnected(peer)
+                          ? 'Voice connected'
+                          : 'Connecting audio…'}
                     </p>
                   </div>
                 )}
@@ -708,7 +807,7 @@ export function ActiveCallStudio({
       </main>
 
       {/* Bottom Control Dock */}
-      <footer className="px-4 py-5 border-t border-slate-800/80 flex items-center justify-center gap-3 shrink-0">
+      <footer className="px-4 pt-4 pb-[max(1.25rem,var(--safe-bottom))] border-t border-slate-800/80 flex items-center justify-center gap-3 shrink-0">
         <button
           type="button"
           onClick={handleToggleMute}
@@ -762,6 +861,8 @@ export function ActiveCallStudio({
           <span>{call.isGroup ? 'Leave' : 'End'}</span>
         </button>
       </footer>
-    </div>
+        </div>
+      )}
+    </>
   );
 }

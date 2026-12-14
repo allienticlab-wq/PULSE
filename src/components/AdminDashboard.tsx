@@ -29,7 +29,6 @@ import {
   ShieldCheck,
   ShieldOff,
   Sliders,
-  Smartphone,
   Trash2,
   Users,
   Video,
@@ -49,7 +48,6 @@ import type {
   SmtpProviderPreset,
   SystemAnnouncementDTO,
   SystemSettingsDTO,
-  TargetPlatform,
   UserProfile,
 } from '../shared/types.ts';
 import { authFetch } from '../lib/firebase.ts';
@@ -168,7 +166,6 @@ export function AdminDashboard({
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
   const [annLevel, setAnnLevel] = useState<AnnouncementLevel>('info');
-  const [annPlatform, setAnnPlatform] = useState<TargetPlatform>('all');
   const [creatingAnn, setCreatingAnn] = useState(false);
 
   // SMTP form state
@@ -185,7 +182,7 @@ export function AdminDashboard({
   const [testingSmtp, setTestingSmtp] = useState(false);
   const [testEmailTo, setTestEmailTo] = useState(currentUser.email);
 
-  // App & Android controls state
+  // App controls state
   const [appName, setAppName] = useState('Pulse');
   const [appDomain, setAppDomain] = useState('pulse.xperiserv.in');
   const [registrationOpen, setRegistrationOpen] = useState(true);
@@ -197,8 +194,6 @@ export function AdminDashboard({
   const [channelsEnabled, setChannelsEnabled] = useState(true);
   const [mediaUploadsEnabled, setMediaUploadsEnabled] = useState(true);
   const [maxUploadMb, setMaxUploadMb] = useState(25);
-  const [androidMinVersion, setAndroidMinVersion] = useState('1.0.0');
-  const [androidDownloadUrl, setAndroidDownloadUrl] = useState('');
   const [webPushEnabled, setWebPushEnabled] = useState(true);
   const [savingSystem, setSavingSystem] = useState(false);
   const [purging, setPurging] = useState(false);
@@ -224,8 +219,6 @@ export function AdminDashboard({
     setChannelsEnabled(cfg.channelsEnabled);
     setMediaUploadsEnabled(cfg.mediaUploadsEnabled);
     setMaxUploadMb(cfg.maxUploadMb);
-    setAndroidMinVersion(cfg.androidMinVersion);
-    setAndroidDownloadUrl(cfg.androidDownloadUrl);
     setWebPushEnabled(cfg.webPushEnabled);
   }, []);
 
@@ -468,11 +461,9 @@ export function AdminDashboard({
           channelsEnabled,
           mediaUploadsEnabled,
           maxUploadMb: Number(maxUploadMb),
-          androidMinVersion: androidMinVersion.trim(),
-          androidDownloadUrl: androidDownloadUrl.trim(),
           webPushEnabled,
         },
-        'App & Android platform controls updated live.',
+        'Web app controls updated live.',
       );
     } finally {
       setSavingSystem(false);
@@ -491,7 +482,7 @@ export function AdminDashboard({
           title: annTitle.trim(),
           body: annBody.trim(),
           level: annLevel,
-          targetPlatform: annPlatform,
+          targetPlatform: 'web',
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -806,7 +797,7 @@ export function AdminDashboard({
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'moderation', label: 'Reports & Safety', icon: ShieldAlert, badge: openReportBadge },
     { id: 'users', label: 'Users', icon: Users },
-    { id: 'system', label: 'App & Android', icon: Sliders },
+    { id: 'system', label: 'App Controls', icon: Sliders },
     { id: 'smtp', label: 'SMTP & OTP', icon: Mail },
     { id: 'audit', label: 'Audit Log', icon: ClipboardList },
   ];
@@ -832,7 +823,7 @@ export function AdminDashboard({
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {settings?.appDomain || 'pulse.xperiserv.in'} · Web &amp; Android Governance
+                {settings?.appDomain || 'pulse.xperiserv.in'} · Web App Governance
               </p>
             </div>
           </div>
@@ -941,10 +932,10 @@ export function AdminDashboard({
                       <div className="flex items-center justify-between gap-2">
                         <div>
                           <h2 className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
-                            Instant App Controls (Web &amp; Android)
+                            Instant App Controls
                           </h2>
                           <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Changes sync live to every connected Web and Android client.
+                            Changes sync live to every connected browser session.
                           </p>
                         </div>
                         <button
@@ -1657,7 +1648,7 @@ export function AdminDashboard({
                 </div>
               )}
 
-              {/* APP & ANDROID CONTROLS + BROADCAST ANNOUNCEMENTS */}
+              {/* WEB APP CONTROLS + BROADCAST ANNOUNCEMENTS */}
               {section === 'system' && (
                 <div className="space-y-6">
                   <form
@@ -1667,10 +1658,10 @@ export function AdminDashboard({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h2 className="font-display font-semibold text-base text-[#0F172A] dark:text-[#F8FAFC]">
-                          App Features, Web &amp; Android Governance
+                          Web App Feature Governance
                         </h2>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Control every module across Web and Android in real time.
+                          Control every module across connected web sessions in real time.
                         </p>
                       </div>
                       <button
@@ -1766,8 +1757,8 @@ export function AdminDashboard({
                         onToggle={() => setMediaUploadsEnabled((v) => !v)}
                       />
                       <QuickSwitch
-                        label="Web & Android Notifications"
-                        description="Allow push/desktop alerts"
+                        label="Browser Notifications"
+                        description="Allow web push & desktop alerts"
                         enabled={webPushEnabled}
                         onToggle={() => setWebPushEnabled((v) => !v)}
                       />
@@ -1786,122 +1777,6 @@ export function AdminDashboard({
                         className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-[#0F172A] dark:text-white"
                       />
                     </label>
-
-                    {/* Android App Distribution */}
-                    <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
-                      <div className="flex items-center gap-2">
-                        <Smartphone className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                          Android &amp; PWA Distribution
-                        </h3>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <label className="space-y-1">
-                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                            Android Minimum Version
-                          </span>
-                          <input
-                            type="text"
-                            value={androidMinVersion}
-                            onChange={(e) => setAndroidMinVersion(e.target.value)}
-                            placeholder="1.0.0"
-                            className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-[#0F172A] dark:text-white"
-                          />
-                        </label>
-                        <label className="space-y-1">
-                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                            Android APK / Play Store Link (Optional HTTPS)
-                          </span>
-                          <input
-                            type="url"
-                            value={androidDownloadUrl}
-                            onChange={(e) => setAndroidDownloadUrl(e.target.value)}
-                            placeholder="https://pulse.xperiserv.in/downloads/pulse.apk"
-                            className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-[#0F172A] dark:text-white"
-                          />
-                        </label>
-                      </div>
-
-                      <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0B1220] p-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                              Easy Google Play Publishing (No Coding Needed)
-                            </p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                              Generate a ready-to-upload Play Store <span className="font-mono">.aab</span> file in 2 minutes using PWABuilder.
-                            </p>
-                          </div>
-                          <a
-                            href="https://www.pwabuilder.com/"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition"
-                          >
-                            <span>Open PWABuilder</span>
-                          </a>
-                        </div>
-
-                        <div className="flex flex-wrap gap-1.5">
-                          {[
-                            {
-                              label: 'Copy Site URL',
-                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}`,
-                            },
-                            {
-                              label: 'Copy Package ID',
-                              value: 'in.xperiserv.pulse',
-                            },
-                            {
-                              label: 'Copy Privacy Policy URL',
-                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/privacy-policy`,
-                            },
-                            {
-                              label: 'Copy Account Deletion URL',
-                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/account-deletion`,
-                            },
-                            {
-                              label: 'Copy Terms URL',
-                              value: `https://${(appDomain || 'pulse.xperiserv.in').replace(/^https?:\/\//, '')}/terms`,
-                            },
-                          ].map((item) => (
-                            <button
-                              key={item.label}
-                              type="button"
-                              onClick={() => {
-                                navigator.clipboard?.writeText(item.value).then(() => {
-                                  onShowToast?.(`Copied: ${item.value}`);
-                                });
-                              }}
-                              className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
-                            >
-                              {item.label}
-                            </button>
-                          ))}
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-                          <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
-                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">1. Download .aab</span>
-                            <p className="mt-0.5 text-slate-500 dark:text-slate-400">
-                              Paste your site URL on PWABuilder → click Android → Download Package.
-                            </p>
-                          </div>
-                          <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
-                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">2. Upload to Play</span>
-                            <p className="mt-0.5 text-slate-500 dark:text-slate-400">
-                              Upload the <span className="font-mono">.aab</span> in Play Console and paste the 3 policy URLs above.
-                            </p>
-                          </div>
-                          <div className="rounded-lg bg-white dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 p-2.5">
-                            <span className="font-semibold text-indigo-600 dark:text-indigo-400">3. Paste Play Link</span>
-                            <p className="mt-0.5 text-slate-500 dark:text-slate-400">
-                              Once live, paste your Google Play link in the box above so users install with 1 tap.
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
                   </form>
 
                   {/* Broadcast Announcements Center */}
@@ -1913,12 +1788,12 @@ export function AdminDashboard({
                           System Broadcast Announcements
                         </h3>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Push targeted notices to All Users, Web only, or Android only in real time.
+                          Push live announcements to all connected web users in real time.
                         </p>
                       </div>
                     </div>
 
-                    <form onSubmit={handleCreateAnnouncement} className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <form onSubmit={handleCreateAnnouncement} className="grid grid-cols-1 md:grid-cols-3 gap-3">
                       <input
                         type="text"
                         required
@@ -1936,16 +1811,7 @@ export function AdminDashboard({
                         <option value="warning">Warning Alert</option>
                         <option value="critical">Critical Alert</option>
                       </select>
-                      <select
-                        value={annPlatform}
-                        onChange={(e) => setAnnPlatform(e.target.value as TargetPlatform)}
-                        className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-[#0F172A] dark:text-white"
-                      >
-                        <option value="all">All Platforms (Web + Android)</option>
-                        <option value="web">Web Only</option>
-                        <option value="android">Android Only</option>
-                      </select>
-                      <div className="md:col-span-3">
+                      <div className="md:col-span-2">
                         <input
                           type="text"
                           required
@@ -2360,7 +2226,7 @@ export function AdminDashboard({
               </button>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Revokes all active Web &amp; Android sessions immediately and disconnects live sockets.
+              Revokes all active sessions immediately and disconnects live sockets.
             </p>
             <input
               type="text"

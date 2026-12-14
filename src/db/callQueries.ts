@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, lt, or } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   callParticipants,
@@ -146,10 +146,74 @@ export async function getCallByIdForUser(
   }
 }
 
+export async function expireStaleCalls(options?: {
+  conversationId?: number;
+  forceExpireAll?: boolean;
+  activeRoomCallIds?: Set<number>;
+}): Promise<number> {
+  try {
+    const now = new Date();
+    const baseWhere = options?.conversationId
+      ? and(
+          eq(calls.conversationId, options.conversationId),
+          or(eq(calls.status, 'ringing'), eq(calls.status, 'active')),
+        )
+      : or(eq(calls.status, 'ringing'), eq(calls.status, 'active'));
+
+    const candidates = await db.select().from(calls).where(baseWhere);
+    if (candidates.length === 0) return 0;
+
+    const ringingTimeoutMs = 75_000;
+    const orphanGraceMs = 15_000;
+    const staleCalls = candidates.filter((c) => {
+      if (options?.forceExpireAll) return true;
+      const ageMs = now.getTime() - new Date(c.startedAt).getTime();
+      const hasLiveRoom = options?.activeRoomCallIds ? options.activeRoomCallIds.has(c.id) : true;
+      if (c.status === 'ringing' && ageMs > ringingTimeoutMs) return true;
+      if (options?.activeRoomCallIds && !hasLiveRoom && ageMs > orphanGraceMs) return true;
+      return false;
+    });
+
+    if (staleCalls.length === 0) return 0;
+
+    for (const stale of staleCalls) {
+      const nextStatus: CallStatus = stale.connectedAt ? 'ended' : 'missed';
+      const durationSec = stale.connectedAt
+        ? Math.max(0, Math.round((now.getTime() - new Date(stale.connectedAt).getTime()) / 1000))
+        : 0;
+      await db
+        .update(calls)
+        .set({
+          status: nextStatus,
+          endedAt: now,
+          durationSec,
+        })
+        .where(eq(calls.id, stale.id));
+      await db
+        .update(callParticipants)
+        .set({
+          status: stale.connectedAt ? 'left' : 'missed',
+          leftAt: now,
+        })
+        .where(
+          and(
+            eq(callParticipants.callId, stale.id),
+            or(eq(callParticipants.status, 'ringing'), eq(callParticipants.status, 'joined')),
+          ),
+        );
+    }
+    return staleCalls.length;
+  } catch (error) {
+    console.error('Failed to expire stale calls:', error);
+    return 0;
+  }
+}
+
 export async function startCall(input: {
   conversationId: number;
   initiatorId: number;
   kind: CallKind;
+  activeRoomCallIds?: Set<number>;
 }): Promise<{ call: CallSessionDTO; reused: boolean; memberIds: number[] }> {
   try {
     const member = await isConversationMember(input.conversationId, input.initiatorId);
@@ -183,7 +247,13 @@ export async function startCall(input: {
       }
     }
 
-    // Check for an existing live call in this conversation
+    // Expire any stale/orphaned ringing or zombie active call in this conversation first
+    await expireStaleCalls({
+      conversationId: input.conversationId,
+      activeRoomCallIds: input.activeRoomCallIds,
+    });
+
+    // Check for an existing genuinely live call in this conversation
     const existingLive = await db
       .select()
       .from(calls)
@@ -460,6 +530,13 @@ export async function listCallHistoryForUser(
 
 export async function listActiveCallsForUser(userId: number): Promise<CallSessionDTO[]> {
   try {
+    const staleThreshold = new Date(Date.now() - 75_000);
+    // Lazily clean up unanswered ringing calls older than 75s
+    await db
+      .update(calls)
+      .set({ status: 'missed', endedAt: new Date() })
+      .where(and(eq(calls.status, 'ringing'), lt(calls.startedAt, staleThreshold)));
+
     const memberships = await db
       .select({ conversationId: conversationMembers.conversationId })
       .from(conversationMembers)

@@ -17,7 +17,6 @@ import { authFetch } from '../lib/firebase.ts';
 import { formatConversationDate, formatMessagePreview } from '../lib/offlineQueue.ts';
 import { Avatar } from './Avatar.tsx';
 import { MessageTick } from './MessageBubble.tsx';
-import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 type InboxFilter = 'all' | 'unread' | 'groups' | 'pinned';
 
@@ -34,8 +33,6 @@ interface InboxPaneProps {
   onOpenCommunities: () => void;
   onOpenJoinInvite: () => void;
   onTogglePinConversation: (conversationId: number, currentlyPinned: boolean) => void;
-  androidDownloadUrl?: string;
-  androidMinVersion?: string;
 }
 
 export const InboxPane = memo(function InboxPane({
@@ -51,8 +48,6 @@ export const InboxPane = memo(function InboxPane({
   onOpenCommunities,
   onOpenJoinInvite,
   onTogglePinConversation,
-  androidDownloadUrl,
-  androidMinVersion,
 }: InboxPaneProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<InboxFilter>('all');
@@ -119,11 +114,6 @@ export const InboxPane = memo(function InboxPane({
             <h1 className="font-display text-xl font-bold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
               Chats
             </h1>
-            <PWAInstallButton
-              variant="compact"
-              androidDownloadUrl={androidDownloadUrl}
-              androidMinVersion={androidMinVersion}
-            />
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
             {conversations.length} {conversations.length === 1 ? 'thread' : 'threads'}
