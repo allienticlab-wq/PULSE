@@ -1,11 +1,24 @@
 import 'dotenv/config';
 import express from 'express';
-import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server as SocketIOServer } from 'socket.io';
 import { z } from 'zod';
+import { CallRoomAuthCache } from './src/lib/callSignalingCache.ts';
+import {
+  addCloudflareSfuTracks,
+  closeCloudflareSfuTracks,
+  CloudflareSessionRegistry,
+  createCloudflareSfuSession,
+  getCloudflareRealtimeConfig,
+  isValidCloudflareSessionId,
+  normalizeCloudflareRealtimePolicy,
+  renegotiateCloudflareSfuSession,
+  resolveCallTransportConfig,
+} from './src/lib/cloudflareRealtimeServer.ts';
+import { resolveIceServersConfig } from './src/lib/iceConfig.ts';
+import { testIntegrationConnection } from './src/lib/adminIntegrations.ts';
 import { WALLPAPER_IDS } from './src/lib/wallpapers.ts';
 import {
   clearSessionCookie,
@@ -32,6 +45,7 @@ import {
   findUserByUsername,
   getAdminOverviewStats,
   getAdminSafetyReportById,
+  getEffectiveIntegrationsEnv,
   getPublicAppConfig,
   getResolvedSmtpConfig,
   getSystemSettingsRow,
@@ -285,6 +299,84 @@ const callMediaPatchSchema = z.object({
   screenSharing: z.boolean().optional(),
 });
 
+const cfSdpSchema = z.object({
+  type: z.enum(['offer', 'answer']),
+  sdp: z.string().min(10).max(131_072),
+});
+
+const cfCreateSessionSchema = z
+  .object({
+    sessionDescription: cfSdpSchema.optional(),
+  })
+  .optional();
+
+const cfTrackObjectSchema = z.object({
+  location: z.enum(['local', 'remote']),
+  mid: z
+    .string()
+    .min(1)
+    .max(32)
+    .regex(/^[a-zA-Z0-9_-]+$/)
+    .optional(),
+  trackName: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[a-zA-Z0-9_.:-]+$/)
+    .optional(),
+  sessionId: z
+    .string()
+    .refine(isValidCloudflareSessionId, 'Invalid remote session ID.')
+    .optional(),
+});
+
+const cfAddTracksSchema = z.object({
+  sessionDescription: cfSdpSchema.optional(),
+  tracks: z.array(cfTrackObjectSchema).min(1).max(16),
+});
+
+const cfRenegotiateSchema = z.object({
+  sessionDescription: cfSdpSchema,
+});
+
+const cfCloseTracksSchema = z.object({
+  tracks: z
+    .array(
+      z.object({
+        mid: z
+          .string()
+          .min(1)
+          .max(32)
+          .regex(/^[a-zA-Z0-9_-]+$/),
+      }),
+    )
+    .min(1)
+    .max(32),
+  sessionDescription: cfSdpSchema.optional(),
+  force: z.boolean().optional(),
+});
+
+const cfSfuAnnounceSchema = z.object({
+  callId: z.number().int().positive(),
+  sessionId: z.string().refine(isValidCloudflareSessionId, 'Invalid session ID.'),
+  tracks: z
+    .array(
+      z.object({
+        trackName: z
+          .string()
+          .min(1)
+          .max(128)
+          .regex(/^[a-zA-Z0-9_.:-]+$/),
+        kind: z.enum(['audio', 'video']),
+      }),
+    )
+    .max(8)
+    .default([]),
+  muted: z.boolean().optional(),
+  videoEnabled: z.boolean().optional(),
+  screenSharing: z.boolean().optional(),
+});
+
 const createStatusSchema = z.object({
   kind: z.enum(['text', 'image', 'video']).default('text'),
   caption: z.string().max(600).default(''),
@@ -395,10 +487,32 @@ const adminSettingsPatchSchema = z.object({
   smtpPass: z.string().max(512).optional(),
   smtpFromName: z.string().trim().max(100).optional(),
   smtpFromEmail: z.string().trim().max(180).optional(),
+  cfRealtimeAppId: z.string().trim().max(128).optional(),
+  cfRealtimeAppToken: z.string().max(512).optional(),
+  cfRealtimeMode: z.enum(['auto', 'always', 'fallback', 'off']).optional(),
+  cfTurnKeyId: z.string().trim().max(128).optional(),
+  cfTurnApiToken: z.string().max(512).optional(),
+  meteredDomain: z.string().trim().max(180).optional(),
+  meteredApiKey: z.string().max(512).optional(),
+  turnUrls: z.string().trim().max(1000).optional(),
+  turnSecret: z.string().max(512).optional(),
+  turnUsername: z.string().trim().max(160).optional(),
+  turnCredential: z.string().max(512).optional(),
+  cdnBaseUrl: z.string().trim().max(500).optional(),
 });
 
 const adminSmtpTestSchema = z.object({
   to: z.string().trim().email('Enter a valid recipient email.').max(180).optional(),
+});
+
+const adminIntegrationTestSchema = z.object({
+  provider: z.enum([
+    'cloudflare_realtime',
+    'cloudflare_turn',
+    'metered_turn',
+    'custom_turn',
+    'cdn',
+  ]),
 });
 
 const adminReportPatchSchema = z.object({
@@ -473,96 +587,6 @@ function createApiWriteLimiter(maxRequestsPerMinute = 180) {
   };
 }
 
-function buildIceServersConfig(): IceServerConfigDTO[] {
-  const servers: IceServerConfigDTO[] = [
-    {
-      urls: [
-        'stun:stun.l.google.com:19302',
-        'stun:stun1.l.google.com:19302',
-        'stun:stun2.l.google.com:19302',
-        'stun:stun.cloudflare.com:3478',
-      ],
-    },
-  ];
-
-  // 1. Self-hosted coturn / custom TURN servers (supports comma-separated UDP/TCP/TLS URLs)
-  const rawTurnUrls = (process.env['TURN_URLS'] || process.env['TURN_URL'] || '')
-    .split(',')
-    .map((u) => u.trim())
-    .filter(Boolean);
-
-  if (rawTurnUrls.length > 0) {
-    const turnSecret = process.env['TURN_SECRET']?.trim();
-    if (turnSecret) {
-      // RFC 5389 / coturn use-auth-secret time-limited HMAC-SHA1 credentials (12h TTL)
-      const expiresAt = Math.floor(Date.now() / 1000) + 12 * 3600;
-      const username = `${expiresAt}:pulse`;
-      const credential = crypto
-        .createHmac('sha1', turnSecret)
-        .update(username)
-        .digest('base64');
-      servers.push({ urls: rawTurnUrls, username, credential });
-    } else {
-      servers.push({
-        urls: rawTurnUrls,
-        username: process.env['TURN_USERNAME'] || undefined,
-        credential: process.env['TURN_CREDENTIAL'] || undefined,
-      });
-    }
-    return servers;
-  }
-
-  // 2. Fallback open-source OpenRelay (metered.ca public coturn) across UDP, TCP, and TLS 443
-  servers.push(
-    {
-      urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443'],
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
-    },
-    {
-      urls: [
-        'turn:openrelay.metered.ca:80?transport=tcp',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
-    },
-  );
-
-  return servers;
-}
-
-let cachedMeteredIce: { servers: IceServerConfigDTO[]; expiresAt: number } | null = null;
-
-async function resolveIceServersConfig(): Promise<IceServerConfigDTO[]> {
-  const base = buildIceServersConfig();
-  const meteredDomain = process.env['METERED_DOMAIN']?.trim();
-  const meteredApiKey = process.env['METERED_API_KEY']?.trim();
-  if (!meteredDomain || !meteredApiKey) {
-    return base;
-  }
-  const now = Date.now();
-  if (cachedMeteredIce && now < cachedMeteredIce.expiresAt) {
-    return cachedMeteredIce.servers;
-  }
-  try {
-    const url = `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`;
-    const response = await fetch(url, { signal: AbortSignal.timeout(4000) });
-    if (response.ok) {
-      const data = (await response.json()) as IceServerConfigDTO[];
-      if (Array.isArray(data) && data.length > 0) {
-        const merged = [base[0], ...data];
-        cachedMeteredIce = { servers: merged, expiresAt: now + 5 * 60 * 1000 };
-        return merged;
-      }
-    }
-  } catch {
-    // Fall back to base ICE servers if Metered API is temporarily unreachable
-  }
-  return base;
-}
-
 function formatCallDurationNotice(sec: number): string {
   const mins = Math.floor(sec / 60);
   const rem = sec % 60;
@@ -633,10 +657,32 @@ export function createPulseServer() {
   };
 
   const httpServer = http.createServer(app);
+  const callAuthCache = new CallRoomAuthCache();
+  const cfSessionRegistry = new CloudflareSessionRegistry();
+  const sfuUpgradedCalls = new Set<number>();
+
+  async function ensureCallParticipant(callId: number, userId: number): Promise<boolean> {
+    if (callAuthCache.isParticipantCached(callId, userId)) {
+      return true;
+    }
+    const { authorized } = await isCallParticipantAuthorized(callId, userId);
+    if (!authorized) return false;
+    callAuthCache.grantParticipant(callId, userId);
+    return true;
+  }
+
+  function cleanupCallRuntimeState(callId: number) {
+    callAuthCache.invalidateCall(callId);
+    cfSessionRegistry.invalidateCall(callId);
+    sfuUpgradedCalls.delete(callId);
+  }
+
   const io = new SocketIOServer(httpServer, {
     path: '/socket.io',
     pingInterval: 15000,
     pingTimeout: 25000,
+    // Disable per-message deflate so tiny real-time ICE/SDP packets flush with zero compression latency
+    perMessageDeflate: false,
     cors: {
       origin: true,
       credentials: true,
@@ -1484,19 +1530,52 @@ export function createPulseServer() {
         res.status(404).json({ error: 'Media not found.' });
         return;
       }
+
       const isInline =
         media.mimeType.startsWith('image/') ||
         media.mimeType.startsWith('video/') ||
         media.mimeType.startsWith('audio/');
-      res.setHeader('Content-Type', media.mimeType);
-      res.setHeader('Content-Length', String(media.byteSize));
+      res.setHeader('ETag', media.etag);
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader(
         'Content-Disposition',
         `${isInline ? 'inline' : 'attachment'}; filename="${media.fileName.replace(/"/g, '')}"`,
       );
-      media.stream.pipe(res);
+
+      if (req.headers['if-none-match'] === media.etag) {
+        res.status(304).end();
+        return;
+      }
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && media.byteSize > 0) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (match) {
+          const start = match[1] ? Number(match[1]) : 0;
+          const end = match[2] ? Math.min(Number(match[2]), media.byteSize - 1) : media.byteSize - 1;
+          if (
+            Number.isInteger(start) &&
+            Number.isInteger(end) &&
+            start >= 0 &&
+            start <= end &&
+            end < media.byteSize
+          ) {
+            const chunkLen = end - start + 1;
+            res.status(206);
+            res.setHeader('Content-Type', media.mimeType);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${media.byteSize}`);
+            res.setHeader('Content-Length', String(chunkLen));
+            media.openStream({ start, end }).pipe(res);
+            return;
+          }
+        }
+      }
+
+      res.setHeader('Content-Type', media.mimeType);
+      res.setHeader('Content-Length', String(media.byteSize));
+      media.openStream().pipe(res);
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to stream media.';
       res.status(msg === 'Forbidden' ? 403 : 500).json({ error: msg });
@@ -1849,8 +1928,18 @@ export function createPulseServer() {
   }
 
   app.get('/api/calls/ice-config', requireAuth, async (_req, res) => {
-    const iceServers = await resolveIceServersConfig();
-    res.json({ iceServers });
+    const effectiveEnv = await getEffectiveIntegrationsEnv();
+    const iceServers = await resolveIceServersConfig({ env: effectiveEnv });
+    const cfConfig = getCloudflareRealtimeConfig(effectiveEnv);
+    const cfRealtimePolicy = normalizeCloudflareRealtimePolicy(
+      effectiveEnv['CLOUDFLARE_REALTIME_MODE'],
+    );
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.json({
+      iceServers,
+      cfRealtimeAvailable: Boolean(cfConfig),
+      cfRealtimePolicy,
+    });
   });
 
   app.get('/api/calls/history', requireAuth, async (req: AuthRequest, res) => {
@@ -1893,12 +1982,19 @@ export function createPulseServer() {
         res.status(403).json({ error: 'Voice and video calling is temporarily disabled by the administrator.' });
         return;
       }
-      const result = await startCall({
-        conversationId: parsed.data.conversationId,
-        initiatorId: userRow.id,
-        kind: parsed.data.kind,
-        activeRoomCallIds: getActiveCallRoomIds(),
-      });
+      const effectiveEnv = await getEffectiveIntegrationsEnv();
+      const [result, iceServers] = await Promise.all([
+        startCall({
+          conversationId: parsed.data.conversationId,
+          initiatorId: userRow.id,
+          kind: parsed.data.kind,
+          activeRoomCallIds: getActiveCallRoomIds(),
+        }),
+        resolveIceServersConfig({ env: effectiveEnv }),
+      ]);
+
+      // Seed in-memory call auth cache so live WebRTC signaling runs at 0 DB queries
+      callAuthCache.setRoomMembers(result.call.id, result.memberIds);
 
       const roomSockets = await io.in(`call:${result.call.id}`).fetchSockets();
       const joinedRoomUserIds = new Set<number>();
@@ -1917,7 +2013,23 @@ export function createPulseServer() {
         io.to(`user:${memberId}`).emit('call:updated', personalized);
       }
 
-      res.status(201).json({ call: result.call, reused: result.reused });
+      const baseTransport = resolveCallTransportConfig({
+        kind: result.call.kind,
+        isGroup: result.call.isGroup,
+        participantCount: result.memberIds.length,
+        env: effectiveEnv,
+      });
+      const callTransport =
+        baseTransport.cfRealtimeAvailable && sfuUpgradedCalls.has(result.call.id)
+          ? { ...baseTransport, mode: 'cloudflare-sfu' as const }
+          : baseTransport;
+
+      res.status(201).json({
+        call: result.call,
+        reused: result.reused,
+        iceServers,
+        callTransport,
+      });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to start call.';
       const status =
@@ -1940,7 +2052,14 @@ export function createPulseServer() {
       const userRow = await resolveCurrentUser(req);
       const videoEnabled =
         typeof req.body?.videoEnabled === 'boolean' ? req.body.videoEnabled : undefined;
-      const result = await joinCall(callId, userRow.id, { videoEnabled });
+      const effectiveEnv = await getEffectiveIntegrationsEnv();
+      const [result, iceServers] = await Promise.all([
+        joinCall(callId, userRow.id, { videoEnabled }),
+        resolveIceServersConfig({ env: effectiveEnv }),
+      ]);
+
+      // Seed in-memory call auth cache so live WebRTC signaling runs at 0 DB queries
+      callAuthCache.setRoomMembers(callId, result.memberIds);
 
       for (const memberId of result.memberIds) {
         const personalized = await getCallByIdForUser(callId, memberId);
@@ -1948,13 +2067,184 @@ export function createPulseServer() {
           io.to(`user:${memberId}`).emit('call:updated', personalized);
         }
       }
-      res.json({ call: result.call });
+
+      const baseTransport = resolveCallTransportConfig({
+        kind: result.call.kind,
+        isGroup: result.call.isGroup,
+        participantCount: result.memberIds.length,
+        env: effectiveEnv,
+      });
+      const callTransport =
+        baseTransport.cfRealtimeAvailable && sfuUpgradedCalls.has(callId)
+          ? { ...baseTransport, mode: 'cloudflare-sfu' as const }
+          : baseTransport;
+
+      res.json({ call: result.call, iceServers, callTransport });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to join call.';
       const status = msg === 'Forbidden' ? 403 : msg.includes('already ended') ? 409 : 500;
       res.status(status).json({ error: msg });
     }
   });
+
+  // ---- Cloudflare Realtime SFU Server-Side Proxy Routes ----
+  app.post('/api/calls/:id/cf-realtime/sessions', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const creds = getCloudflareRealtimeConfig(await getEffectiveIntegrationsEnv());
+      if (!creds) {
+        res.status(503).json({ error: 'Cloudflare Realtime SFU is not configured on this server.' });
+        return;
+      }
+      const callId = Number(req.params.id);
+      if (!Number.isInteger(callId) || callId <= 0) {
+        res.status(400).json({ error: 'Invalid call ID.' });
+        return;
+      }
+      const parsed = cfCreateSessionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid Cloudflare session payload.' });
+        return;
+      }
+      const userRow = await resolveCurrentUser(req);
+      const authorized = await ensureCallParticipant(callId, userRow.id);
+      if (!authorized) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+
+      const session = await createCloudflareSfuSession(creds, parsed.data?.sessionDescription);
+      cfSessionRegistry.register(session.sessionId, callId, userRow.id);
+      res.status(201).json(session);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to create Cloudflare Realtime session.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/calls/:id/cf-realtime/sessions/:sessionId/tracks/new',
+    requireAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const creds = getCloudflareRealtimeConfig(await getEffectiveIntegrationsEnv());
+        if (!creds) {
+          res.status(503).json({ error: 'Cloudflare Realtime SFU is not configured on this server.' });
+          return;
+        }
+        const callId = Number(req.params.id);
+        const sessionId = String(req.params.sessionId ?? '');
+        if (!Number.isInteger(callId) || callId <= 0 || !isValidCloudflareSessionId(sessionId)) {
+          res.status(400).json({ error: 'Invalid call or session ID.' });
+          return;
+        }
+        const parsed = cfAddTracksSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid tracks payload.' });
+          return;
+        }
+        const userRow = await resolveCurrentUser(req);
+        const authorized = await ensureCallParticipant(callId, userRow.id);
+        if (!authorized || !cfSessionRegistry.isOwnedBy(sessionId, callId, userRow.id)) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        // Prevent cross-call track subscription: remote sessionIds must belong to this call
+        for (const track of parsed.data.tracks) {
+          if (track.location === 'remote') {
+            if (!track.sessionId || !cfSessionRegistry.belongsToCall(track.sessionId, callId)) {
+              res.status(403).json({ error: 'Remote track session is not part of this call.' });
+              return;
+            }
+          }
+        }
+
+        const result = await addCloudflareSfuTracks(creds, sessionId, parsed.data);
+        res.json(result);
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : 'Failed to negotiate Cloudflare tracks.';
+        res.status(502).json({ error: msg });
+      }
+    },
+  );
+
+  app.put(
+    '/api/calls/:id/cf-realtime/sessions/:sessionId/renegotiate',
+    requireAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const creds = getCloudflareRealtimeConfig(await getEffectiveIntegrationsEnv());
+        if (!creds) {
+          res.status(503).json({ error: 'Cloudflare Realtime SFU is not configured on this server.' });
+          return;
+        }
+        const callId = Number(req.params.id);
+        const sessionId = String(req.params.sessionId ?? '');
+        if (!Number.isInteger(callId) || callId <= 0 || !isValidCloudflareSessionId(sessionId)) {
+          res.status(400).json({ error: 'Invalid call or session ID.' });
+          return;
+        }
+        const parsed = cfRenegotiateSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Invalid renegotiation payload.' });
+          return;
+        }
+        const userRow = await resolveCurrentUser(req);
+        const authorized = await ensureCallParticipant(callId, userRow.id);
+        if (!authorized || !cfSessionRegistry.isOwnedBy(sessionId, callId, userRow.id)) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const result = await renegotiateCloudflareSfuSession(
+          creds,
+          sessionId,
+          parsed.data.sessionDescription,
+        );
+        res.json(result);
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : 'Failed to renegotiate Cloudflare session.';
+        res.status(502).json({ error: msg });
+      }
+    },
+  );
+
+  app.put(
+    '/api/calls/:id/cf-realtime/sessions/:sessionId/tracks/close',
+    requireAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const creds = getCloudflareRealtimeConfig(await getEffectiveIntegrationsEnv());
+        if (!creds) {
+          res.status(503).json({ error: 'Cloudflare Realtime SFU is not configured on this server.' });
+          return;
+        }
+        const callId = Number(req.params.id);
+        const sessionId = String(req.params.sessionId ?? '');
+        if (!Number.isInteger(callId) || callId <= 0 || !isValidCloudflareSessionId(sessionId)) {
+          res.status(400).json({ error: 'Invalid call or session ID.' });
+          return;
+        }
+        const parsed = cfCloseTracksSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Invalid close-tracks payload.' });
+          return;
+        }
+        const userRow = await resolveCurrentUser(req);
+        const authorized = await ensureCallParticipant(callId, userRow.id);
+        if (!authorized || !cfSessionRegistry.isOwnedBy(sessionId, callId, userRow.id)) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const result = await closeCloudflareSfuTracks(creds, sessionId, parsed.data);
+        res.json(result);
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : 'Failed to close Cloudflare tracks.';
+        res.status(502).json({ error: msg });
+      }
+    },
+  );
 
   app.post('/api/calls/:id/decline', requireAuth, async (req: AuthRequest, res) => {
     try {
@@ -1965,6 +2255,9 @@ export function createPulseServer() {
       }
       const userRow = await resolveCurrentUser(req);
       const result = await declineCall(callId, userRow.id);
+      if (result.ended) {
+        cleanupCallRuntimeState(callId);
+      }
 
       for (const memberId of result.memberIds) {
         const personalized = await getCallByIdForUser(callId, memberId);
@@ -1997,6 +2290,9 @@ export function createPulseServer() {
       }
       const userRow = await resolveCurrentUser(req);
       const result = await leaveOrEndCall(callId, userRow.id);
+      if (result.ended) {
+        cleanupCallRuntimeState(callId);
+      }
 
       io.to(`call:${callId}`).emit('call:peer_left', { callId, userId: userRow.id });
       for (const memberId of result.memberIds) {
@@ -2784,8 +3080,35 @@ export function createPulseServer() {
       res.json({ settings: updated, appConfig: publicConfig });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to update system settings.';
-      const status = msg.includes('URL') ? 400 : 500;
-      res.status(status).json({ error: msg });
+      const isValidationErr =
+        msg.includes('URL') ||
+        msg.includes('Metered') ||
+        msg.includes('TURN') ||
+        msg.includes('CDN');
+      res.status(isValidationErr ? 400 : 500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/integrations/test', requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const parsed = adminIntegrationTestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Select a valid API integration provider to test.' });
+        return;
+      }
+      const adminRow = await resolveCurrentUser(req);
+      const effectiveEnv = await getEffectiveIntegrationsEnv();
+      const result = await testIntegrationConnection(parsed.data.provider, effectiveEnv);
+      await recordAdminAudit({
+        adminId: adminRow.id,
+        action: 'integrations.tested',
+        targetType: 'system',
+        summary: `Tested ${parsed.data.provider} (${result.ok ? 'OK' : 'FAILED'}, ${result.latencyMs}ms)`,
+      });
+      res.json(result);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Integration test failed.';
+      res.status(500).json({ error: msg });
     }
   });
 
@@ -2966,6 +3289,7 @@ export function createPulseServer() {
       }
       const adminRow = await resolveCurrentUser(req);
       const { conversationId } = await adminForceEndCall(adminRow.id, callId);
+      cleanupCallRuntimeState(callId);
       const memberIds = await getConversationMemberIds(conversationId);
       for (const memberId of memberIds) {
         const personalized = await getCallByIdForUser(callId, memberId);
@@ -3249,10 +3573,13 @@ export function createPulseServer() {
             ack?.({ ok: false, error: 'Invalid call ID.' });
             return;
           }
-          const { authorized } = await isCallParticipantAuthorized(callId, userId);
-          if (!authorized) {
-            ack?.({ ok: false, error: 'Forbidden' });
-            return;
+          if (!callAuthCache.isParticipantCached(callId, userId)) {
+            const { authorized } = await isCallParticipantAuthorized(callId, userId);
+            if (!authorized) {
+              ack?.({ ok: false, error: 'Forbidden' });
+              return;
+            }
+            callAuthCache.grantParticipant(callId, userId);
           }
 
           const roomName = `call:${callId}`;
@@ -3409,12 +3736,16 @@ export function createPulseServer() {
 
         if (!safeDescription && !safeCandidate) return;
 
-        // Verify BOTH sender and target belong to the call's conversation
-        const [senderAuth, targetAuth] = await Promise.all([
-          isCallParticipantAuthorized(callId, userId),
-          isCallParticipantAuthorized(callId, targetUserId),
-        ]);
-        if (!senderAuth.authorized || !targetAuth.authorized) return;
+        // Zero-DB synchronous fast-path: preserve exact SDP/ICE ordering with 0ms DB overhead
+        if (!callAuthCache.areBothParticipantsCached(callId, userId, targetUserId)) {
+          const [senderAuth, targetAuth] = await Promise.all([
+            isCallParticipantAuthorized(callId, userId),
+            isCallParticipantAuthorized(callId, targetUserId),
+          ]);
+          if (!senderAuth.authorized || !targetAuth.authorized) return;
+          callAuthCache.grantParticipant(callId, userId);
+          callAuthCache.grantParticipant(callId, targetUserId);
+        }
 
         const fullUser = socket.data.user as {
           id: number;
@@ -3455,11 +3786,15 @@ export function createPulseServer() {
         ) {
           return;
         }
-        const [senderAuth, targetAuth] = await Promise.all([
-          isCallParticipantAuthorized(callId, userId),
-          isCallParticipantAuthorized(callId, targetUserId),
-        ]);
-        if (!senderAuth.authorized || !targetAuth.authorized) return;
+        if (!callAuthCache.areBothParticipantsCached(callId, userId, targetUserId)) {
+          const [senderAuth, targetAuth] = await Promise.all([
+            isCallParticipantAuthorized(callId, userId),
+            isCallParticipantAuthorized(callId, targetUserId),
+          ]);
+          if (!senderAuth.authorized || !targetAuth.authorized) return;
+          callAuthCache.grantParticipant(callId, userId);
+          callAuthCache.grantParticipant(callId, targetUserId);
+        }
 
         io.to(`user:${targetUserId}`).emit('call:network_hint', {
           callId,
@@ -3472,7 +3807,13 @@ export function createPulseServer() {
     socket.on('call:media_state', async (payload: unknown) => {
       const parsed = callMediaPatchSchema.safeParse(payload);
       if (!parsed.success) return;
-      if (socket.data.activeCall?.callId === parsed.data.callId) {
+      const callId = parsed.data.callId;
+      if (!callAuthCache.isParticipantCached(callId, userId)) {
+        const { authorized } = await isCallParticipantAuthorized(callId, userId);
+        if (!authorized) return;
+        callAuthCache.grantParticipant(callId, userId);
+      }
+      if (socket.data.activeCall?.callId === callId) {
         socket.data.activeCall = {
           ...socket.data.activeCall,
           ...(parsed.data.muted !== undefined ? { muted: parsed.data.muted } : {}),
@@ -3484,20 +3825,233 @@ export function createPulseServer() {
             : {}),
         };
       }
-      const ok = await updateCallParticipantMedia(parsed.data.callId, userId, {
-        muted: parsed.data.muted,
-        videoEnabled: parsed.data.videoEnabled,
-        screenSharing: parsed.data.screenSharing,
-      });
-      if (!ok) return;
-      socket.to(`call:${parsed.data.callId}`).emit('call:media_state', {
-        callId: parsed.data.callId,
+      if (socket.data.cfSfu?.callId === callId) {
+        socket.data.cfSfu = {
+          ...socket.data.cfSfu,
+          ...(parsed.data.muted !== undefined ? { muted: parsed.data.muted } : {}),
+          ...(parsed.data.videoEnabled !== undefined
+            ? { videoEnabled: parsed.data.videoEnabled }
+            : {}),
+          ...(parsed.data.screenSharing !== undefined
+            ? { screenSharing: parsed.data.screenSharing }
+            : {}),
+        };
+      }
+      // Broadcast immediately so remote video/mute UI toggles with zero DB lag
+      socket.to(`call:${callId}`).emit('call:media_state', {
+        callId,
         userId,
         muted: parsed.data.muted,
         videoEnabled: parsed.data.videoEnabled,
         screenSharing: parsed.data.screenSharing,
       });
+      // Persist asynchronously in background so PostgreSQL latency never stalls live calls
+      void updateCallParticipantMedia(callId, userId, {
+        muted: parsed.data.muted,
+        videoEnabled: parsed.data.videoEnabled,
+        screenSharing: parsed.data.screenSharing,
+      });
     });
+
+    // ---- Cloudflare Realtime SFU Room Coordination (0-DB fast-path) ----
+    socket.on(
+      'call:sfu_join',
+      async (
+        payload: unknown,
+        ack?: (response: {
+          ok: boolean;
+          peers?: Array<{
+            userId: number;
+            displayName: string;
+            avatarUrl: string | null;
+            sessionId: string;
+            tracks: Array<{ trackName: string; kind: 'audio' | 'video' }>;
+            muted: boolean;
+            videoEnabled: boolean;
+            screenSharing: boolean;
+          }>;
+          error?: string;
+        }) => void,
+      ) => {
+        try {
+          const parsed = cfSfuAnnounceSchema.safeParse(payload);
+          if (!parsed.success) {
+            ack?.({ ok: false, error: 'Invalid SFU join payload.' });
+            return;
+          }
+          const { callId, sessionId, tracks } = parsed.data;
+          const authorized = await ensureCallParticipant(callId, userId);
+          if (!authorized || !cfSessionRegistry.isOwnedBy(sessionId, callId, userId)) {
+            ack?.({ ok: false, error: 'Forbidden' });
+            return;
+          }
+
+          const roomName = `call:${callId}`;
+          const sfuState = {
+            callId,
+            sessionId,
+            tracks,
+            muted: Boolean(parsed.data.muted),
+            videoEnabled: Boolean(parsed.data.videoEnabled),
+            screenSharing: Boolean(parsed.data.screenSharing),
+          };
+          socket.data.cfSfu = sfuState;
+          socket.data.activeCall = {
+            callId,
+            muted: sfuState.muted,
+            videoEnabled: sfuState.videoEnabled,
+            screenSharing: sfuState.screenSharing,
+          };
+
+          const existingSockets = await io.in(roomName).fetchSockets();
+          const peersMap = new Map<
+            number,
+            {
+              userId: number;
+              displayName: string;
+              avatarUrl: string | null;
+              sessionId: string;
+              tracks: Array<{ trackName: string; kind: 'audio' | 'video' }>;
+              muted: boolean;
+              videoEnabled: boolean;
+              screenSharing: boolean;
+            }
+          >();
+
+          for (const remoteSocket of existingSockets) {
+            const remoteUser = remoteSocket.data.user as
+              | { id: number; displayName?: string; avatarUrl?: string | null }
+              | undefined;
+            const remoteSfu = remoteSocket.data.cfSfu as
+              | {
+                  callId: number;
+                  sessionId: string;
+                  tracks: Array<{ trackName: string; kind: 'audio' | 'video' }>;
+                  muted?: boolean;
+                  videoEnabled?: boolean;
+                  screenSharing?: boolean;
+                }
+              | undefined;
+            if (
+              !remoteUser ||
+              remoteUser.id === userId ||
+              !remoteSfu ||
+              remoteSfu.callId !== callId
+            ) {
+              continue;
+            }
+            peersMap.set(remoteUser.id, {
+              userId: remoteUser.id,
+              displayName: remoteUser.displayName ?? 'Pulse User',
+              avatarUrl: remoteUser.avatarUrl ?? null,
+              sessionId: remoteSfu.sessionId,
+              tracks: remoteSfu.tracks,
+              muted: Boolean(remoteSfu.muted),
+              videoEnabled: Boolean(remoteSfu.videoEnabled),
+              screenSharing: Boolean(remoteSfu.screenSharing),
+            });
+          }
+
+          await socket.join(roomName);
+          const peersList = Array.from(peersMap.values());
+          ack?.({ ok: true, peers: peersList });
+
+          const fullUser = socket.data.user as {
+            id: number;
+            displayName?: string;
+            avatarUrl?: string | null;
+          };
+          socket.to(roomName).emit('call:sfu_peer_tracks', {
+            callId,
+            userId,
+            displayName: fullUser.displayName ?? 'Pulse User',
+            avatarUrl: fullUser.avatarUrl ?? null,
+            sessionId,
+            tracks,
+            muted: sfuState.muted,
+            videoEnabled: sfuState.videoEnabled,
+            screenSharing: sfuState.screenSharing,
+          });
+        } catch (err) {
+          console.error('call:sfu_join failed:', err);
+          ack?.({ ok: false, error: 'Could not join Cloudflare Realtime room.' });
+        }
+      },
+    );
+
+    socket.on('call:sfu_publish', async (payload: unknown) => {
+      const parsed = cfSfuAnnounceSchema.safeParse(payload);
+      if (!parsed.success) return;
+      const { callId, sessionId, tracks } = parsed.data;
+      const authorized = await ensureCallParticipant(callId, userId);
+      if (!authorized || !cfSessionRegistry.isOwnedBy(sessionId, callId, userId)) return;
+
+      const sfuState = {
+        callId,
+        sessionId,
+        tracks,
+        muted: Boolean(parsed.data.muted),
+        videoEnabled: Boolean(parsed.data.videoEnabled),
+        screenSharing: Boolean(parsed.data.screenSharing),
+      };
+      socket.data.cfSfu = sfuState;
+
+      const fullUser = socket.data.user as {
+        id: number;
+        displayName?: string;
+        avatarUrl?: string | null;
+      };
+      socket.to(`call:${callId}`).emit('call:sfu_peer_tracks', {
+        callId,
+        userId,
+        displayName: fullUser.displayName ?? 'Pulse User',
+        avatarUrl: fullUser.avatarUrl ?? null,
+        sessionId,
+        tracks,
+        muted: sfuState.muted,
+        videoEnabled: sfuState.videoEnabled,
+        screenSharing: sfuState.screenSharing,
+      });
+    });
+
+    socket.on('call:sfu_leave', async (payload: { callId?: number }) => {
+      const callId = Number(payload?.callId);
+      if (!Number.isInteger(callId) || callId <= 0) return;
+      if (socket.data.cfSfu?.callId === callId) {
+        socket.data.cfSfu = undefined;
+      }
+      if (socket.data.activeCall?.callId === callId) {
+        socket.data.activeCall = undefined;
+      }
+      await socket.leave(`call:${callId}`);
+      socket.to(`call:${callId}`).emit('call:sfu_peer_left', { callId, userId });
+    });
+
+    socket.on(
+      'call:upgrade_sfu',
+      async (payload: { callId?: number; reason?: unknown }) => {
+        const callId = Number(payload?.callId);
+        if (!Number.isInteger(callId) || callId <= 0) return;
+        if (!getCloudflareRealtimeConfig(await getEffectiveIntegrationsEnv())) return;
+        const authorized = await ensureCallParticipant(callId, userId);
+        if (!authorized) return;
+
+        if (sfuUpgradedCalls.size > 2000) {
+          sfuUpgradedCalls.clear();
+        }
+        sfuUpgradedCalls.add(callId);
+
+        const reason =
+          typeof payload?.reason === 'string' && payload.reason.length <= 120
+            ? payload.reason
+            : 'Escalated to Cloudflare Realtime SFU';
+        io.to(`call:${callId}`).emit('call:use_sfu', {
+          callId,
+          reason,
+          initiatedBy: userId,
+        });
+      },
+    );
 
     // ---- Phase 5: Broadcast Channel Live Subscriptions ----
     socket.on('channel:join', async (payload: { channelId?: number }) => {
@@ -3538,6 +4092,9 @@ export function createPulseServer() {
             void (async () => {
               const callCleanups = await handleUserDisconnectFromCalls(userId);
               for (const item of callCleanups) {
+                if (item.ended) {
+                  cleanupCallRuntimeState(item.call.id);
+                }
                 io.to(`call:${item.call.id}`).emit('call:peer_left', {
                   callId: item.call.id,
                   userId,
@@ -3596,14 +4153,30 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    // Serve Vite content-hashed assets with 1-year immutable CDN caching
     app.use(
-      express.static(distDir, {
-        maxAge: '7d',
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '365d',
+        immutable: true,
         index: false,
       }),
     );
+    app.use(
+      express.static(distDir, {
+        maxAge: '1d',
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

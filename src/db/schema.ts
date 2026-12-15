@@ -801,6 +801,18 @@ export const systemSettings = pgTable('system_settings', {
   smtpPassEnc: text('smtp_pass_enc'),
   smtpFromName: text('smtp_from_name').default('Pulse Messenger').notNull(),
   smtpFromEmail: text('smtp_from_email').default('').notNull(),
+  cfRealtimeAppId: text('cf_realtime_app_id').default('').notNull(),
+  cfRealtimeAppTokenEnc: text('cf_realtime_app_token_enc'),
+  cfRealtimeMode: text('cf_realtime_mode').default('auto').notNull(), // 'auto' | 'always' | 'fallback' | 'off'
+  cfTurnKeyId: text('cf_turn_key_id').default('').notNull(),
+  cfTurnApiTokenEnc: text('cf_turn_api_token_enc'),
+  meteredDomain: text('metered_domain').default('').notNull(),
+  meteredApiKeyEnc: text('metered_api_key_enc'),
+  turnUrls: text('turn_urls').default('').notNull(),
+  turnSecretEnc: text('turn_secret_enc'),
+  turnUsername: text('turn_username').default('').notNull(),
+  turnCredentialEnc: text('turn_credential_enc'),
+  cdnBaseUrl: text('cdn_base_url').default('').notNull(),
   updatedBy: integer('updated_by').references(() => users.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

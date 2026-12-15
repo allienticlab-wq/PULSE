@@ -264,6 +264,15 @@ export interface IceServerConfigDTO {
   credential?: string;
 }
 
+export type CallTransportMode = 'p2p' | 'cloudflare-sfu';
+export type CloudflareRealtimePolicy = 'auto' | 'always' | 'fallback' | 'off';
+
+export interface CallTransportConfigDTO {
+  mode: CallTransportMode;
+  cfRealtimeAvailable: boolean;
+  policy: CloudflareRealtimePolicy;
+}
+
 export type StatusKind = 'text' | 'image' | 'video';
 export type StatusBackgroundKey = 'indigo' | 'slate' | 'emerald' | 'amber' | 'rose' | 'midnight';
 
@@ -439,10 +448,44 @@ export interface SystemSettingsDTO {
   smtpSecure: boolean;
   smtpUser: string;
   smtpPasswordConfigured: boolean;
-  smtpSource: 'database' | 'env' | 'unconfigured';
+  smtpSource: IntegrationSource;
   smtpFromName: string;
   smtpFromEmail: string;
+  cfRealtimeAppId: string;
+  cfRealtimeTokenConfigured: boolean;
+  cfRealtimeMode: CloudflareRealtimePolicy;
+  cfRealtimeSource: IntegrationSource;
+  cfTurnKeyId: string;
+  cfTurnTokenConfigured: boolean;
+  cfTurnSource: IntegrationSource;
+  meteredDomain: string;
+  meteredApiKeyConfigured: boolean;
+  meteredSource: IntegrationSource;
+  turnUrls: string;
+  turnUsername: string;
+  turnSecretConfigured: boolean;
+  turnCredentialConfigured: boolean;
+  customTurnSource: IntegrationSource;
+  cdnBaseUrl: string;
+  cdnSource: IntegrationSource;
   updatedAt: string;
+}
+
+export type IntegrationSource = 'database' | 'env' | 'unconfigured';
+
+export type AdminIntegrationProvider =
+  | 'cloudflare_realtime'
+  | 'cloudflare_turn'
+  | 'metered_turn'
+  | 'custom_turn'
+  | 'cdn';
+
+export interface AdminIntegrationTestResultDTO {
+  ok: boolean;
+  provider: AdminIntegrationProvider;
+  latencyMs: number;
+  message: string;
+  details?: string;
 }
 
 export interface AdminOverviewStatsDTO {
@@ -464,6 +507,9 @@ export interface AdminOverviewStatsDTO {
   totalMediaBytes: number;
   activeSessions: number;
   smtpConfigured: boolean;
+  cfRealtimeConfigured: boolean;
+  turnConfigured: boolean;
+  cdnConfigured: boolean;
   maintenanceMode: boolean;
   uptimeSec: number;
 }

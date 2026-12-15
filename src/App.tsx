@@ -41,10 +41,12 @@ import type {
   AdminSafetyReportDTO,
   CallKind,
   CallSessionDTO,
+  CallTransportConfigDTO,
   ChannelSummaryDTO,
   CommunitySummaryDTO,
   ConversationSummaryDTO,
   DeviceKeyBundleDTO,
+  IceServerConfigDTO,
   MessageDTO,
   PollDTO,
   PublicAppConfigDTO,
@@ -151,6 +153,8 @@ export default function App() {
   const [activeCallSession, setActiveCallSession] = useState<{
     call: CallSessionDTO;
     initialVideo: boolean;
+    iceServers?: IceServerConfigDTO[] | null;
+    callTransport?: CallTransportConfigDTO | null;
   } | null>(null);
 
   // Phase 5 24-Hour Status Stories & Broadcast Channels state
@@ -200,9 +204,12 @@ export default function App() {
   const peerKeyBundlesRef = useRef<Record<number, DeviceKeyBundleDTO[]>>({});
   peerKeyBundlesRef.current = peerKeyBundles;
 
-  const activeCallSessionRef = useRef<{ call: CallSessionDTO; initialVideo: boolean } | null>(
-    null,
-  );
+  const activeCallSessionRef = useRef<{
+    call: CallSessionDTO;
+    initialVideo: boolean;
+    iceServers?: IceServerConfigDTO[] | null;
+    callTransport?: CallTransportConfigDTO | null;
+  } | null>(null);
   activeCallSessionRef.current = activeCallSession;
 
   const typingTimersRef = useRef<Record<string, number>>({});
@@ -1637,7 +1644,12 @@ export default function App() {
       }
       const started: CallSessionDTO = data.call;
       setIncomingCall(null);
-      setActiveCallSession({ call: started, initialVideo: kind === 'video' });
+      setActiveCallSession({
+        call: started,
+        initialVideo: kind === 'video',
+        iceServers: Array.isArray(data.iceServers) ? data.iceServers : null,
+        callTransport: data.callTransport ?? null,
+      });
       fetchCallsData();
     } catch {
       showToast('Network error starting call.');
@@ -1649,8 +1661,12 @@ export default function App() {
       showToast('End your current call before joining another.');
       return;
     }
+    const wantVideo = withVideo ?? call.kind === 'video';
     try {
-      const res = await authFetch(`/api/calls/${call.id}/join`, { method: 'POST' });
+      const res = await authFetch(`/api/calls/${call.id}/join`, {
+        method: 'POST',
+        body: JSON.stringify({ videoEnabled: wantVideo }),
+      });
       const data = await res.json();
       if (!res.ok) {
         showToast(data.error ?? 'Could not join call.');
@@ -1661,7 +1677,9 @@ export default function App() {
       setIncomingCall(null);
       setActiveCallSession({
         call: data.call,
-        initialVideo: withVideo ?? call.kind === 'video',
+        initialVideo: wantVideo,
+        iceServers: Array.isArray(data.iceServers) ? data.iceServers : null,
+        callTransport: data.callTransport ?? null,
       });
       fetchCallsData();
     } catch {
@@ -2408,6 +2426,8 @@ export default function App() {
           call={activeCallSession.call}
           currentUser={profile}
           initialVideo={activeCallSession.initialVideo}
+          initialIceServers={activeCallSession.iceServers}
+          initialTransport={activeCallSession.callTransport}
           onEndCall={handleEndActiveCall}
         />
       )}

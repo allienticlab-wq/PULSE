@@ -21,6 +21,7 @@ import {
   MessageSquare,
   Phone,
   PhoneOff,
+  Plug,
   RefreshCw,
   Search,
   Send,
@@ -53,9 +54,17 @@ import type {
 import { authFetch } from '../lib/firebase.ts';
 import { formatConversationDate } from '../lib/offlineQueue.ts';
 import { triggerCsvDownload } from '../lib/adminExport.ts';
+import { AdminIntegrationsPanel } from './AdminIntegrationsPanel.tsx';
 import { Avatar } from './Avatar.tsx';
 
-type AdminSection = 'overview' | 'moderation' | 'users' | 'system' | 'smtp' | 'audit';
+type AdminSection =
+  | 'overview'
+  | 'moderation'
+  | 'users'
+  | 'system'
+  | 'integrations'
+  | 'smtp'
+  | 'audit';
 
 interface AdminDashboardProps {
   currentUser: UserProfile;
@@ -798,6 +807,7 @@ export function AdminDashboard({
     { id: 'moderation', label: 'Reports & Safety', icon: ShieldAlert, badge: openReportBadge },
     { id: 'users', label: 'Users', icon: Users },
     { id: 'system', label: 'App Controls', icon: Sliders },
+    { id: 'integrations', label: 'API Integrations', icon: Plug },
     { id: 'smtp', label: 'SMTP & OTP', icon: Mail },
     { id: 'audit', label: 'Audit Log', icon: ClipboardList },
   ];
@@ -994,10 +1004,43 @@ export function AdminDashboard({
 
                     <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 flex flex-col justify-between gap-4">
                       <div>
-                        <h2 className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
-                          System Status
-                        </h2>
+                        <div className="flex items-center justify-between gap-2">
+                          <h2 className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
+                            System Status
+                          </h2>
+                          <button
+                            type="button"
+                            onClick={() => setSection('integrations')}
+                            className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                          >
+                            Manage APIs →
+                          </button>
+                        </div>
                         <div className="mt-3 space-y-2.5 text-xs">
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 dark:text-slate-400">Cloudflare Realtime SFU</span>
+                            <span
+                              className={`font-semibold ${
+                                stats.cfRealtimeConfigured
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {stats.cfRealtimeConfigured ? 'Active' : 'Not Configured'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 dark:text-slate-400">Global TURN Relay</span>
+                            <span
+                              className={`font-semibold ${
+                                stats.turnConfigured
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {stats.turnConfigured ? 'Connected' : 'Fallback Only'}
+                            </span>
+                          </div>
                           <div className="flex items-center justify-between">
                             <span className="text-slate-500 dark:text-slate-400">Email OTP SMTP</span>
                             <span
@@ -2079,6 +2122,17 @@ export function AdminDashboard({
                     </button>
                   </div>
                 </div>
+              )}
+
+              {/* API INTEGRATIONS HUB */}
+              {section === 'integrations' && (
+                <AdminIntegrationsPanel
+                  settings={settings}
+                  onPatchSettings={patchSettings}
+                  onJumpToSmtp={() => setSection('smtp')}
+                  onShowToast={onShowToast}
+                  onAuditRefresh={loadAudit}
+                />
               )}
 
               {/* AUDIT LOG */}

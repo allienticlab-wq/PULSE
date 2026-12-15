@@ -17,7 +17,15 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type { CallSessionDTO, IceServerConfigDTO, UserProfile } from '../shared/types.ts';
+import type {
+  CallSessionDTO,
+  CallTransportConfigDTO,
+  CallTransportMode,
+  CloudflareRealtimePolicy,
+  IceServerConfigDTO,
+  UserProfile,
+} from '../shared/types.ts';
+import { CloudflareRealtimeCallManager } from '../lib/cloudflareRealtimeClient.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { ensureSocketConnected } from '../lib/socket.ts';
 import {
@@ -84,6 +92,7 @@ function StreamVideo({
     };
 
     el.addEventListener('loadedmetadata', onReadyToPlay);
+    el.addEventListener('loadeddata', onReadyToPlay);
     el.addEventListener('canplay', onReadyToPlay);
     stream?.addEventListener('addtrack', onAddTrack);
     stream?.addEventListener('removetrack', tryPlay);
@@ -92,6 +101,7 @@ function StreamVideo({
 
     return () => {
       el.removeEventListener('loadedmetadata', onReadyToPlay);
+      el.removeEventListener('loadeddata', onReadyToPlay);
       el.removeEventListener('canplay', onReadyToPlay);
       stream?.removeEventListener('addtrack', onAddTrack);
       stream?.removeEventListener('removetrack', tryPlay);
@@ -255,6 +265,8 @@ interface ActiveCallStudioProps {
   call: CallSessionDTO;
   currentUser: UserProfile;
   initialVideo: boolean;
+  initialIceServers?: IceServerConfigDTO[] | null;
+  initialTransport?: CallTransportConfigDTO | null;
   onEndCall: () => Promise<void>;
 }
 
@@ -262,6 +274,8 @@ export function ActiveCallStudio({
   call,
   currentUser,
   initialVideo,
+  initialIceServers,
+  initialTransport,
   onEndCall,
 }: ActiveCallStudioProps) {
   const [minimized, setMinimized] = useState(false);
@@ -269,6 +283,7 @@ export function ActiveCallStudio({
   const [videoEnabled, setVideoEnabled] = useState(initialVideo);
   const [screenSharing, setScreenSharing] = useState(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [localStreamVersion, setLocalStreamVersion] = useState(0);
   const [remotePeers, setRemotePeers] = useState<RemotePeerState[]>([]);
   const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('good');
   const [rttMs, setRttMs] = useState<number | null>(null);
@@ -278,9 +293,23 @@ export function ActiveCallStudio({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [ending, setEnding] = useState(false);
   const [bootRetryTick, setBootRetryTick] = useState(0);
+  const [activeTransport, setActiveTransport] = useState<CallTransportMode>(() =>
+    initialTransport?.mode === 'cloudflare-sfu' && initialTransport.cfRealtimeAvailable
+      ? 'cloudflare-sfu'
+      : 'p2p',
+  );
 
-  const managerRef = useRef<PulseWebRTCManager | null>(null);
+  const managerRef = useRef<PulseWebRTCManager | CloudflareRealtimeCallManager | null>(null);
   const initialVideoRef = useRef(initialVideo);
+  const videoEnabledRef = useRef(videoEnabled);
+  videoEnabledRef.current = videoEnabled;
+  const activeTransportRef = useRef<CallTransportMode>(activeTransport);
+  activeTransportRef.current = activeTransport;
+  const initialIceServersRef = useRef(initialIceServers);
+  initialIceServersRef.current = initialIceServers;
+  const cfRealtimeAvailableRef = useRef<boolean>(initialTransport?.cfRealtimeAvailable ?? false);
+  const cfRealtimePolicyRef = useRef<CloudflareRealtimePolicy>(initialTransport?.policy ?? 'auto');
+  const sfuFailedRef = useRef<boolean>(false);
 
   // Elapsed timer while connected or waiting
   useEffect(() => {
@@ -296,7 +325,35 @@ export function ActiveCallStudio({
     return () => window.clearInterval(timer);
   }, [call.connectedAt, call.startedAt]);
 
-  // Initialize WebRTC Peer Manager with guaranteed live Socket.IO + server ICE (STUN/TURN) config
+  // Listen for coordinated room-wide P2P -> Cloudflare Realtime SFU escalation
+  useEffect(() => {
+    let active = true;
+    let boundSocket: Awaited<ReturnType<typeof ensureSocketConnected>> | null = null;
+
+    const onUseSfu = (payload: { callId: number; reason?: string }) => {
+      if (!active || payload.callId !== call.id) return;
+      if (activeTransportRef.current === 'cloudflare-sfu' || sfuFailedRef.current) return;
+      initialVideoRef.current = videoEnabledRef.current;
+      cfRealtimeAvailableRef.current = true;
+      setNotice('Switching to Cloudflare Edge for a smoother connection…');
+      setActiveTransport('cloudflare-sfu');
+    };
+
+    ensureSocketConnected(8000)
+      .then((sock) => {
+        if (!active) return;
+        boundSocket = sock;
+        sock.on('call:use_sfu', onUseSfu);
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      boundSocket?.off('call:use_sfu', onUseSfu);
+    };
+  }, [call.id]);
+
+  // Initialize WebRTC Peer Manager (direct P2P or Cloudflare Realtime SFU)
   useEffect(() => {
     let active = true;
 
@@ -316,49 +373,100 @@ export function ActiveCallStudio({
       }
       if (!active || !socket) return;
 
-      let iceServers: IceServerConfigDTO[] = [
-        { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
-      ];
-      try {
-        const res = await authFetch('/api/calls/ice-config');
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-            iceServers = data.iceServers;
+      let iceServers: IceServerConfigDTO[] =
+        Array.isArray(initialIceServersRef.current) && initialIceServersRef.current.length > 0
+          ? initialIceServersRef.current
+          : [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+
+      if (!initialIceServersRef.current || initialIceServersRef.current.length === 0) {
+        try {
+          const res = await authFetch('/api/calls/ice-config');
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+              iceServers = data.iceServers;
+              initialIceServersRef.current = data.iceServers;
+            }
+            if (typeof data.cfRealtimeAvailable === 'boolean') {
+              cfRealtimeAvailableRef.current = data.cfRealtimeAvailable;
+            }
+            if (typeof data.cfRealtimePolicy === 'string') {
+              cfRealtimePolicyRef.current = data.cfRealtimePolicy as CloudflareRealtimePolicy;
+            }
           }
+        } catch {
+          // Fallback STUN already set
         }
-      } catch {
-        // Fallback STUN already set
       }
 
       if (!active || !socket) return;
 
-      const mgr = new PulseWebRTCManager({
-        callId: call.id,
-        currentUserId: currentUser.id,
-        socket,
-        iceServers,
-        callbacks: {
-          onPeersChanged: (peers) => {
-            if (active) setRemotePeers(peers);
-          },
-          onLocalStreamChanged: (stream) => {
-            if (active) setLocalStream(stream);
-          },
-          onScreenShareChanged: (sharing) => {
-            if (active) setScreenSharing(sharing);
-          },
-          onNetworkQualityChanged: (quality, rtt) => {
-            if (active) {
-              setNetworkQuality(quality);
-              setRttMs(rtt);
-            }
-          },
-          onNotice: (msg) => {
-            if (active) setNotice(msg);
-          },
+      const sharedCallbacks = {
+        onPeersChanged: (peers: RemotePeerState[]) => {
+          if (active) setRemotePeers(peers);
         },
-      });
+        onLocalStreamChanged: (stream: MediaStream | null) => {
+          if (active) {
+            setLocalStream(stream);
+            setLocalStreamVersion((v) => v + 1);
+          }
+        },
+        onScreenShareChanged: (sharing: boolean) => {
+          if (active) setScreenSharing(sharing);
+        },
+        onNetworkQualityChanged: (quality: NetworkQuality, rtt: number | null) => {
+          if (active) {
+            setNetworkQuality(quality);
+            setRttMs(rtt);
+          }
+        },
+        onNotice: (msg: string) => {
+          if (active) setNotice(msg);
+        },
+      };
+
+      const mgr =
+        activeTransport === 'cloudflare-sfu'
+          ? new CloudflareRealtimeCallManager({
+              callId: call.id,
+              currentUserId: currentUser.id,
+              socket,
+              iceServers,
+              callbacks: {
+                ...sharedCallbacks,
+                onSfuFailed: () => {
+                  if (!active) return;
+                  sfuFailedRef.current = true;
+                  initialVideoRef.current = videoEnabledRef.current;
+                  setNotice('Cloudflare Edge unavailable — using direct peer connection.');
+                  setActiveTransport('p2p');
+                },
+              },
+            })
+          : new PulseWebRTCManager({
+              callId: call.id,
+              currentUserId: currentUser.id,
+              socket,
+              iceServers,
+              callbacks: {
+                ...sharedCallbacks,
+                onFallbackRecommended: (reason) => {
+                  if (
+                    !active ||
+                    !cfRealtimeAvailableRef.current ||
+                    cfRealtimePolicyRef.current === 'off' ||
+                    sfuFailedRef.current ||
+                    activeTransportRef.current === 'cloudflare-sfu'
+                  ) {
+                    return;
+                  }
+                  initialVideoRef.current = videoEnabledRef.current;
+                  setNotice('Direct connection stalled — switching to Cloudflare Edge…');
+                  socket.emit('call:upgrade_sfu', { callId: call.id, reason });
+                  setActiveTransport('cloudflare-sfu');
+                },
+              },
+            });
 
       managerRef.current = mgr;
       const ready = await mgr.start(initialVideoRef.current);
@@ -375,7 +483,7 @@ export function ActiveCallStudio({
       managerRef.current?.destroy();
       managerRef.current = null;
     };
-  }, [call.id, currentUser.id, bootRetryTick]);
+  }, [call.id, currentUser.id, activeTransport, bootRetryTick]);
 
   async function handleToggleMute() {
     const next = !muted;
@@ -389,6 +497,29 @@ export function ActiveCallStudio({
 
   async function handleToggleVideo() {
     const next = !videoEnabled;
+    // In 'auto' mode, turning camera ON during a 1-on-1 voice call upgrades both peers to Cloudflare Realtime SFU
+    if (
+      next &&
+      activeTransportRef.current === 'p2p' &&
+      cfRealtimeAvailableRef.current &&
+      cfRealtimePolicyRef.current === 'auto' &&
+      !sfuFailedRef.current
+    ) {
+      initialVideoRef.current = true;
+      setVideoEnabled(true);
+      setNotice('Upgrading video call to Cloudflare Edge…');
+      ensureSocketConnected(4000)
+        .then((sock) => {
+          sock.emit('call:upgrade_sfu', {
+            callId: call.id,
+            reason: 'Video enabled during voice call',
+          });
+        })
+        .catch(() => {});
+      setActiveTransport('cloudflare-sfu');
+      return;
+    }
+
     const actual = await managerRef.current?.toggleVideo(next);
     if (typeof actual === 'boolean') setVideoEnabled(actual);
   }
@@ -424,10 +555,11 @@ export function ActiveCallStudio({
     peer.iceConnectionState === 'completed' ||
     peer.connectionState === 'connected';
   const hasRemoteVideo = (peer: RemotePeerState) => {
-    if (!peer.videoEnabled && !peer.screenSharing) return false;
     const source = peer.videoStream ?? peer.stream;
     const videoTracks = source?.getVideoTracks().filter((t) => t.readyState === 'live') ?? [];
-    return videoTracks.length > 0;
+    if (videoTracks.length === 0) return false;
+    if (peer.videoEnabled || peer.screenSharing) return true;
+    return videoTracks.some((t) => !t.muted);
   };
 
   const anyPeerConnected = remotePeers.some(isPeerConnected);
@@ -579,6 +711,15 @@ export function ActiveCallStudio({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {activeTransport === 'cloudflare-sfu' && (
+            <div
+              className="px-2.5 py-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 text-indigo-200 text-[11px] font-mono tracking-tight hidden md:inline-flex items-center"
+              title="Routed through Cloudflare Realtime Edge SFU"
+            >
+              Edge SFU
+            </div>
+          )}
+
           <div
             className={`px-3 py-1.5 rounded-xl border text-xs font-mono tabular-nums inline-flex items-center gap-1.5 ${
               networkQuality === 'reconnecting' || networkQuality === 'weak'
@@ -697,7 +838,12 @@ export function ActiveCallStudio({
               ))}
               <div className="w-44 lg:w-full h-32 rounded-2xl bg-[#111827] border border-slate-800 overflow-hidden relative flex flex-col items-center justify-center shrink-0">
                 {videoEnabled && localStream ? (
-                  <StreamVideo stream={localStream} muted mirrored />
+                  <StreamVideo
+                    stream={localStream}
+                    streamVersion={localStreamVersion}
+                    muted
+                    mirrored
+                  />
                 ) : (
                   <Avatar name={currentUser.displayName} src={currentUser.avatarUrl} size="md" />
                 )}
@@ -775,6 +921,7 @@ export function ActiveCallStudio({
               {(videoEnabled || screenSharing) && localStream ? (
                 <StreamVideo
                   stream={localStream}
+                  streamVersion={localStreamVersion}
                   muted
                   mirrored={!screenSharing}
                   className={screenSharing ? 'w-full h-full object-contain bg-black' : 'w-full h-full object-cover'}

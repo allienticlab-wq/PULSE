@@ -21,8 +21,8 @@ export async function connectPulseSocket(): Promise<Socket> {
 
     const socket = io(window.location.origin, {
       path: '/socket.io',
-      // Start with polling and seamlessly upgrade to WebSocket so strict proxies/mobile networks never stall
-      transports: ['polling', 'websocket'],
+      // Connect over direct WebSocket first for lowest signaling latency, with automatic polling fallback behind strict proxies
+      transports: ['websocket', 'polling'],
       withCredentials: true,
       auth: (cb) => {
         getFreshIdToken()

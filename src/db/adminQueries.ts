@@ -25,6 +25,15 @@ import {
   resolveSmtpFromSettingsAndEnv,
   type ResolvedSmtpConfig,
 } from '../lib/mailer.ts';
+import {
+  getCachedIntegrations,
+  invalidateIntegrationsCache,
+  resolveIntegrationsFromSettingsAndEnv,
+  sanitizeMeteredDomain,
+  sanitizePublicHttpsOrigin,
+  sanitizeTurnUrls,
+} from '../lib/adminIntegrations.ts';
+import { normalizeCloudflareRealtimePolicy } from '../lib/cloudflareRealtimeServer.ts';
 import type {
   AdminActiveCallDTO,
   AdminAuditLogDTO,
@@ -33,6 +42,7 @@ import type {
   AdminSafetyReportDTO,
   AdminUserRowDTO,
   AnnouncementLevel,
+  CloudflareRealtimePolicy,
   PublicAppConfigDTO,
   SafetyReportReason,
   SafetyReportSeverity,
@@ -405,10 +415,16 @@ export function sanitizeHttpUrl(raw: string): string {
   }
 }
 
+export async function getEffectiveIntegrationsEnv(): Promise<Record<string, string | undefined>> {
+  const { effectiveEnv } = await getCachedIntegrations(() => getSystemSettingsRow());
+  return effectiveEnv;
+}
+
 export function mapSystemSettingsDTO(
   row: typeof systemSettings.$inferSelect,
 ): SystemSettingsDTO {
   const smtp = resolveSmtpFromSettingsAndEnv(row);
+  const { summary: integrations } = resolveIntegrationsFromSettingsAndEnv(row);
   return {
     appName: row.appName,
     appDomain: row.appDomain,
@@ -433,6 +449,23 @@ export function mapSystemSettingsDTO(
     smtpSource: smtp.source,
     smtpFromName: row.smtpFromName,
     smtpFromEmail: row.smtpFromEmail,
+    cfRealtimeAppId: integrations.cfRealtimeAppId,
+    cfRealtimeTokenConfigured: integrations.cfRealtimeTokenConfigured,
+    cfRealtimeMode: integrations.cfRealtimeMode,
+    cfRealtimeSource: integrations.cfRealtimeSource,
+    cfTurnKeyId: integrations.cfTurnKeyId,
+    cfTurnTokenConfigured: integrations.cfTurnTokenConfigured,
+    cfTurnSource: integrations.cfTurnSource,
+    meteredDomain: integrations.meteredDomain,
+    meteredApiKeyConfigured: integrations.meteredApiKeyConfigured,
+    meteredSource: integrations.meteredSource,
+    turnUrls: integrations.turnUrls,
+    turnUsername: integrations.turnUsername,
+    turnSecretConfigured: integrations.turnSecretConfigured,
+    turnCredentialConfigured: integrations.turnCredentialConfigured,
+    customTurnSource: integrations.customTurnSource,
+    cdnBaseUrl: integrations.cdnBaseUrl,
+    cdnSource: integrations.cdnSource,
     updatedAt: toIso(row.updatedAt),
   };
 }
@@ -625,6 +658,18 @@ export async function updateSystemSettings(
     smtpPass?: string; // optional plaintext update; empty string keeps existing; '__CLEAR__' clears
     smtpFromName?: string;
     smtpFromEmail?: string;
+    cfRealtimeAppId?: string;
+    cfRealtimeAppToken?: string; // empty string keeps existing; '__CLEAR__' clears
+    cfRealtimeMode?: CloudflareRealtimePolicy;
+    cfTurnKeyId?: string;
+    cfTurnApiToken?: string;
+    meteredDomain?: string;
+    meteredApiKey?: string;
+    turnUrls?: string;
+    turnSecret?: string;
+    turnUsername?: string;
+    turnCredential?: string;
+    cdnBaseUrl?: string;
   },
 ): Promise<SystemSettingsDTO> {
   await getSystemSettingsRow();
@@ -675,12 +720,110 @@ export async function updateSystemSettings(
     updates.smtpPassEnc = encryptSecret(patch.smtpPass.trim());
   }
 
+  // External API Integrations (strictly validated; secrets encrypted at rest with AES-256-GCM)
+  const touchedIntegrations: string[] = [];
+  if (patch.cfRealtimeAppId !== undefined) {
+    updates.cfRealtimeAppId = patch.cfRealtimeAppId.trim().slice(0, 128);
+    touchedIntegrations.push('Cloudflare Realtime SFU');
+  }
+  if (patch.cfRealtimeMode !== undefined) {
+    updates.cfRealtimeMode = normalizeCloudflareRealtimePolicy(patch.cfRealtimeMode);
+    if (!touchedIntegrations.includes('Cloudflare Realtime SFU')) {
+      touchedIntegrations.push('Cloudflare Realtime SFU');
+    }
+  }
+  if (patch.cfRealtimeAppToken === '__CLEAR__') {
+    updates.cfRealtimeAppTokenEnc = null;
+    if (!touchedIntegrations.includes('Cloudflare Realtime SFU')) {
+      touchedIntegrations.push('Cloudflare Realtime SFU');
+    }
+  } else if (patch.cfRealtimeAppToken && patch.cfRealtimeAppToken.trim().length > 0) {
+    updates.cfRealtimeAppTokenEnc = encryptSecret(patch.cfRealtimeAppToken.trim());
+    if (!touchedIntegrations.includes('Cloudflare Realtime SFU')) {
+      touchedIntegrations.push('Cloudflare Realtime SFU');
+    }
+  }
+
+  if (patch.cfTurnKeyId !== undefined) {
+    updates.cfTurnKeyId = patch.cfTurnKeyId.trim().slice(0, 128);
+    touchedIntegrations.push('Cloudflare TURN CDN');
+  }
+  if (patch.cfTurnApiToken === '__CLEAR__') {
+    updates.cfTurnApiTokenEnc = null;
+    if (!touchedIntegrations.includes('Cloudflare TURN CDN')) {
+      touchedIntegrations.push('Cloudflare TURN CDN');
+    }
+  } else if (patch.cfTurnApiToken && patch.cfTurnApiToken.trim().length > 0) {
+    updates.cfTurnApiTokenEnc = encryptSecret(patch.cfTurnApiToken.trim());
+    if (!touchedIntegrations.includes('Cloudflare TURN CDN')) {
+      touchedIntegrations.push('Cloudflare TURN CDN');
+    }
+  }
+
+  if (patch.meteredDomain !== undefined) {
+    updates.meteredDomain = sanitizeMeteredDomain(patch.meteredDomain);
+    touchedIntegrations.push('Metered TURN');
+  }
+  if (patch.meteredApiKey === '__CLEAR__') {
+    updates.meteredApiKeyEnc = null;
+    if (!touchedIntegrations.includes('Metered TURN')) {
+      touchedIntegrations.push('Metered TURN');
+    }
+  } else if (patch.meteredApiKey && patch.meteredApiKey.trim().length > 0) {
+    updates.meteredApiKeyEnc = encryptSecret(patch.meteredApiKey.trim());
+    if (!touchedIntegrations.includes('Metered TURN')) {
+      touchedIntegrations.push('Metered TURN');
+    }
+  }
+
+  if (patch.turnUrls !== undefined) {
+    updates.turnUrls = sanitizeTurnUrls(patch.turnUrls);
+    touchedIntegrations.push('Custom TURN');
+  }
+  if (patch.turnUsername !== undefined) {
+    updates.turnUsername = patch.turnUsername.trim().slice(0, 160);
+    if (!touchedIntegrations.includes('Custom TURN')) {
+      touchedIntegrations.push('Custom TURN');
+    }
+  }
+  if (patch.turnSecret === '__CLEAR__') {
+    updates.turnSecretEnc = null;
+    if (!touchedIntegrations.includes('Custom TURN')) {
+      touchedIntegrations.push('Custom TURN');
+    }
+  } else if (patch.turnSecret && patch.turnSecret.trim().length > 0) {
+    updates.turnSecretEnc = encryptSecret(patch.turnSecret.trim());
+    if (!touchedIntegrations.includes('Custom TURN')) {
+      touchedIntegrations.push('Custom TURN');
+    }
+  }
+  if (patch.turnCredential === '__CLEAR__') {
+    updates.turnCredentialEnc = null;
+    if (!touchedIntegrations.includes('Custom TURN')) {
+      touchedIntegrations.push('Custom TURN');
+    }
+  } else if (patch.turnCredential && patch.turnCredential.trim().length > 0) {
+    updates.turnCredentialEnc = encryptSecret(patch.turnCredential.trim());
+    if (!touchedIntegrations.includes('Custom TURN')) {
+      touchedIntegrations.push('Custom TURN');
+    }
+  }
+
+  if (patch.cdnBaseUrl !== undefined) {
+    updates.cdnBaseUrl = sanitizePublicHttpsOrigin(patch.cdnBaseUrl);
+    touchedIntegrations.push('Static Asset CDN');
+  }
+
   const [updated] = await db
     .update(systemSettings)
     .set(updates)
     .where(eq(systemSettings.id, 1))
     .returning();
 
+  // Immediately invalidate cached effective env + edge ICE cache so changes take effect with zero restart
+  invalidateIntegrationsCache();
+
+  const isIntegrationEdit = touchedIntegrations.length > 0;
   const isSmtpEdit =
     patch.smtpHost !== undefined ||
     patch.smtpUser !== undefined ||
@@ -689,11 +832,17 @@ export async function updateSystemSettings(
 
   await recordAdminAudit({
     adminId,
-    action: isSmtpEdit ? 'smtp.updated' : 'settings.updated',
+    action: isIntegrationEdit
+      ? 'integrations.updated'
+      : isSmtpEdit
+        ? 'smtp.updated'
+        : 'settings.updated',
     targetType: 'system',
-    summary: isSmtpEdit
-      ? `Updated SMTP delivery (${updated.smtpHost}:${updated.smtpPort})`
-      : `Updated platform & app controls (maintenance=${updated.maintenanceMode ? 'ON' : 'OFF'}, calls=${updated.callsEnabled ? 'ON' : 'OFF'})`,
+    summary: isIntegrationEdit
+      ? `Updated API integrations (${touchedIntegrations.join(', ')})`
+      : isSmtpEdit
+        ? `Updated SMTP delivery (${updated.smtpHost}:${updated.smtpPort})`
+        : `Updated platform & app controls (maintenance=${updated.maintenanceMode ? 'ON' : 'OFF'}, calls=${updated.callsEnabled ? 'ON' : 'OFF'})`,
   });
 
   return mapSystemSettingsDTO(updated);
@@ -755,6 +904,15 @@ export async function getAdminOverviewStats(
     getResolvedSmtpConfig(),
   ]);
 
+  const { summary: integrations } = resolveIntegrationsFromSettingsAndEnv(settings);
+  const cfRealtimeConfigured =
+    integrations.cfRealtimeSource !== 'unconfigured' && integrations.cfRealtimeMode !== 'off';
+  const turnConfigured =
+    integrations.cfTurnSource !== 'unconfigured' ||
+    integrations.meteredSource !== 'unconfigured' ||
+    integrations.customTurnSource !== 'unconfigured';
+  const cdnConfigured = integrations.cdnSource !== 'unconfigured';
+
   return {
     totalUsers: totalUsersRow?.cnt ?? 0,
     adminCount: adminCountRow?.cnt ?? 0,
@@ -774,6 +932,9 @@ export async function getAdminOverviewStats(
     totalMediaBytes: Number(mediaAggRow?.bytes ?? 0),
     activeSessions: activeSessionsRow?.cnt ?? 0,
     smtpConfigured: smtp.configured,
+    cfRealtimeConfigured,
+    turnConfigured,
+    cdnConfigured,
     maintenanceMode: settings.maintenanceMode,
     uptimeSec: Math.floor(process.uptime()),
   };

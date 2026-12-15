@@ -6,8 +6,21 @@ import {defineConfig} from 'vite';
 
 import {VitePWA} from 'vite-plugin-pwa';
 
+function resolveAssetBase(): string {
+  const raw = process.env.CDN_BASE_URL?.trim();
+  if (!raw) return '/';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return '/';
+    return `${parsed.toString().replace(/\/+$/, '')}/`;
+  } catch {
+    return '/';
+  }
+}
+
 export default defineConfig(() => {
   return {
+    base: resolveAssetBase(),
     plugins: [
       react(),
       tailwindcss(),

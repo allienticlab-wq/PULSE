@@ -273,10 +273,11 @@ export async function getAuthorizedMediaStream(
   uploadId: string,
   viewerUserId: number,
 ): Promise<{
-  stream: fs.ReadStream;
+  openStream: (range?: { start: number; end: number }) => fs.ReadStream;
   mimeType: string;
   fileName: string;
   byteSize: number;
+  etag: string;
 } | null> {
   try {
     const rows = await db
@@ -332,11 +333,16 @@ export async function getAuthorizedMediaStream(
 
     const filePath = resolveConfinedPath(row.storageKey);
     const stat = await fsp.stat(filePath);
+    const etag = `"pulse-${row.uploadId}-${stat.size}"`;
     return {
-      stream: fs.createReadStream(filePath),
+      openStream: (range) =>
+        range
+          ? fs.createReadStream(filePath, { start: range.start, end: range.end })
+          : fs.createReadStream(filePath),
       mimeType: row.mimeType,
       fileName: row.fileName,
       byteSize: stat.size,
+      etag,
     };
   } catch (error) {
     if (error instanceof Error && error.message === 'Forbidden') throw error;

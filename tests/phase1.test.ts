@@ -53,6 +53,30 @@ import {
   resolveAudioDurationSec,
   VOICE_WAVEFORM_BAR_COUNT,
 } from '../src/lib/voiceRecorder.ts';
+import { CallRoomAuthCache } from '../src/lib/callSignalingCache.ts';
+import {
+  isBlockedPrivateHostname,
+  resolveIntegrationsFromSettingsAndEnv,
+  sanitizeMeteredDomain,
+  sanitizePublicHttpsOrigin,
+  sanitizeTurnUrls,
+  testIntegrationConnection,
+} from '../src/lib/adminIntegrations.ts';
+import {
+  addCloudflareSfuTracks,
+  closeCloudflareSfuTracks,
+  CloudflareSessionRegistry,
+  createCloudflareSfuSession,
+  isValidCloudflareSessionId,
+  renegotiateCloudflareSfuSession,
+  resolveCallTransportConfig,
+} from '../src/lib/cloudflareRealtimeServer.ts';
+import {
+  buildBaseIceServersConfig,
+  normalizeCdnBaseUrl,
+  resetIceServerCache,
+  resolveIceServersConfig,
+} from '../src/lib/iceConfig.ts';
 import type { ConversationSummaryDTO, MessageDTO, UserProfile } from '../src/shared/types.ts';
 
 test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth gates', async (t) => {
@@ -108,6 +132,10 @@ test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth
     { method: 'POST', path: '/api/calls/1/join' },
     { method: 'POST', path: '/api/calls/1/decline' },
     { method: 'POST', path: '/api/calls/1/end' },
+    { method: 'POST', path: '/api/calls/1/cf-realtime/sessions' },
+    { method: 'POST', path: '/api/calls/1/cf-realtime/sessions/sess_12345678/tracks/new' },
+    { method: 'PUT', path: '/api/calls/1/cf-realtime/sessions/sess_12345678/renegotiate' },
+    { method: 'PUT', path: '/api/calls/1/cf-realtime/sessions/sess_12345678/tracks/close' },
     { method: 'GET', path: '/api/status' },
     { method: 'POST', path: '/api/status' },
     { method: 'POST', path: '/api/status/1/view' },
@@ -142,6 +170,7 @@ test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth
     { method: 'GET', path: '/api/admin/settings' },
     { method: 'POST', path: '/api/admin/users/1/warn' },
     { method: 'PATCH', path: '/api/admin/settings' },
+    { method: 'POST', path: '/api/admin/integrations/test' },
     { method: 'POST', path: '/api/admin/smtp/test' },
     { method: 'GET', path: '/api/admin/reports' },
     { method: 'PATCH', path: '/api/admin/reports/1' },
@@ -801,5 +830,318 @@ test('Pulse voice recorder: MIME selection, RMS metering, waveform resampling, a
   assert.deepEqual(extractWaveformFromMetadata(null), [...DEFAULT_VOICE_WAVEFORM]);
   assert.deepEqual(extractWaveformFromMetadata({ waveform: [50] }), [...DEFAULT_VOICE_WAVEFORM]);
 });
+
+test('Pulse low-latency call signaling cache & global CDN ICE/TURN config', async () => {
+  // 1. In-memory CallRoomAuthCache validates active call peers synchronously with TTL & invalidation
+  const cache = new CallRoomAuthCache({ ttlMs: 5000, maxRooms: 2 });
+  cache.setRoomMembers(101, [10, 20], 1000);
+  assert.equal(cache.isParticipantCached(101, 10, 1500), true);
+  assert.equal(cache.areBothParticipantsCached(101, 10, 20, 1500), true);
+  assert.equal(cache.areBothParticipantsCached(101, 10, 99, 1500), false);
+  // Expires cleanly after TTL
+  assert.equal(cache.isParticipantCached(101, 10, 7000), false);
+
+  cache.grantParticipant(202, 5, 10_000);
+  cache.grantParticipant(202, 6, 10_000);
+  assert.equal(cache.areBothParticipantsCached(202, 5, 6, 10_500), true);
+  cache.invalidateCall(202);
+  assert.equal(cache.areBothParticipantsCached(202, 5, 6, 10_500), false);
+
+  // 2. CDN base URL normalization allows only safe HTTPS origins
+  assert.equal(normalizeCdnBaseUrl('https://cdn.pulse.example.com/'), 'https://cdn.pulse.example.com');
+  assert.equal(normalizeCdnBaseUrl('http://insecure.example.com'), '');
+  assert.equal(normalizeCdnBaseUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeCdnBaseUrl(''), '');
+
+  // 3. Cloudflare Calls Global Anycast TURN CDN resolution & caching
+  resetIceServerCache();
+  let fetchCalls = 0;
+  const mockCloudflareFetch = (async (input: string | URL | Request) => {
+    fetchCalls += 1;
+    const url = String(input);
+    assert.ok(url.startsWith('https://rtc.live.cloudflare.com/v1/turn/keys/cf-key-123/'));
+    return new Response(
+      JSON.stringify({
+        iceServers: {
+          urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:5349?transport=tcp'],
+          username: 'cf-temp-user',
+          credential: 'cf-temp-cred',
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as unknown as typeof fetch;
+
+  const cfEnv = {
+    CLOUDFLARE_TURN_KEY_ID: 'cf-key-123',
+    CLOUDFLARE_TURN_API_TOKEN: 'cf-secret-token',
+  };
+  const first = await resolveIceServersConfig({ env: cfEnv, fetchImpl: mockCloudflareFetch });
+  const second = await resolveIceServersConfig({ env: cfEnv, fetchImpl: mockCloudflareFetch });
+  assert.equal(fetchCalls, 1, 'Cloudflare TURN credentials should be cached across rapid calls');
+  assert.equal(first.length, 2);
+  assert.equal(second[1].username, 'cf-temp-user');
+
+  // 4. Self-hosted HMAC TURN credentials
+  const { servers: customServers, hasCustomTurn } = buildBaseIceServersConfig(
+    {
+      TURN_URLS: 'turn:turn.example.com:3478,turns:turn.example.com:5349',
+      TURN_SECRET: 'super-secret-turn-key',
+    },
+    1_700_000_000,
+  );
+  assert.equal(hasCustomTurn, true);
+  assert.equal(customServers.length, 2);
+  assert.ok(customServers[1].username?.endsWith(':pulse'));
+  assert.ok(Boolean(customServers[1].credential));
+
+  resetIceServerCache();
+});
+
+test('Pulse Cloudflare Realtime SFU: smart transport policy, session ownership isolation, and REST proxy', async () => {
+  // 1. Unconfigured credentials always stay on direct P2P cleanly
+  const unconfigured = resolveCallTransportConfig({
+    kind: 'video',
+    isGroup: true,
+    participantCount: 4,
+    env: {},
+  });
+  assert.deepEqual(unconfigured, {
+    mode: 'p2p',
+    cfRealtimeAvailable: false,
+    policy: 'auto',
+  });
+
+  // 2. 'auto' policy uses Cloudflare Realtime SFU only when required (video or group/3+ participants),
+  //    keeping 1-on-1 voice calls on lightweight direct P2P (with auto-fallback available)
+  const autoEnv = {
+    CLOUDFLARE_REALTIME_APP_ID: 'cf-app-999',
+    CLOUDFLARE_REALTIME_APP_TOKEN: 'cf-secret-xyz',
+    CLOUDFLARE_REALTIME_MODE: 'auto',
+  };
+  assert.equal(
+    resolveCallTransportConfig({ kind: 'voice', isGroup: false, participantCount: 2, env: autoEnv })
+      .mode,
+    'p2p',
+  );
+  assert.equal(
+    resolveCallTransportConfig({ kind: 'video', isGroup: false, participantCount: 2, env: autoEnv })
+      .mode,
+    'cloudflare-sfu',
+  );
+  assert.equal(
+    resolveCallTransportConfig({ kind: 'voice', isGroup: true, participantCount: 3, env: autoEnv })
+      .mode,
+    'cloudflare-sfu',
+  );
+
+  // 3. 'always', 'fallback', and 'off' modes behave as expected
+  assert.equal(
+    resolveCallTransportConfig({
+      kind: 'voice',
+      isGroup: false,
+      participantCount: 2,
+      env: { ...autoEnv, CLOUDFLARE_REALTIME_MODE: 'always' },
+    }).mode,
+    'cloudflare-sfu',
+  );
+  assert.equal(
+    resolveCallTransportConfig({
+      kind: 'video',
+      isGroup: true,
+      participantCount: 5,
+      env: { ...autoEnv, CLOUDFLARE_REALTIME_MODE: 'fallback' },
+    }).mode,
+    'p2p',
+  );
+  assert.deepEqual(
+    resolveCallTransportConfig({
+      kind: 'video',
+      isGroup: true,
+      participantCount: 5,
+      env: { ...autoEnv, CLOUDFLARE_REALTIME_MODE: 'off' },
+    }),
+    { mode: 'p2p', cfRealtimeAvailable: false, policy: 'off' },
+  );
+
+  // 4. Session ID validation and ownership/call isolation registry
+  assert.equal(isValidCloudflareSessionId('cf_sess_1234567890'), true);
+  assert.equal(isValidCloudflareSessionId('../etc/passwd'), false);
+  assert.equal(isValidCloudflareSessionId('short'), false);
+
+  const registry = new CloudflareSessionRegistry({ ttlMs: 10_000, maxSessions: 10 });
+  registry.register('sess_alice_001', 55, 10, 1000);
+  registry.register('sess_bob_002', 55, 20, 1000);
+  registry.register('sess_other_003', 99, 30, 1000);
+
+  assert.equal(registry.isOwnedBy('sess_alice_001', 55, 10, 2000), true);
+  assert.equal(registry.isOwnedBy('sess_alice_001', 55, 20, 2000), false);
+  assert.equal(registry.isOwnedBy('sess_alice_001', 99, 10, 2000), false);
+  assert.equal(registry.belongsToCall('sess_bob_002', 55, 2000), true);
+  assert.equal(registry.belongsToCall('sess_other_003', 55, 2000), false);
+  assert.equal(registry.isOwnedBy('sess_alice_001', 55, 10, 15_000), false); // expired
+
+  registry.invalidateCall(55);
+  assert.equal(registry.belongsToCall('sess_bob_002', 55, 2000), false);
+  assert.equal(registry.isOwnedBy('sess_other_003', 99, 30, 2000), true);
+
+  // 5. Cloudflare Realtime SFU REST helpers target rtc.live.cloudflare.com with Bearer token
+  const requests: Array<{ url: string; method: string; auth: string | null }> = [];
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    requests.push({
+      url,
+      method: init?.method ?? 'GET',
+      auth: headers.get('Authorization'),
+    });
+    if (url.endsWith('/sessions/new')) {
+      return new Response(JSON.stringify({ sessionId: 'cf_session_abcdef12' }), { status: 201 });
+    }
+    if (url.endsWith('/tracks/new')) {
+      return new Response(
+        JSON.stringify({
+          requiresImmediateRenegotiation: true,
+          sessionDescription: { type: 'answer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' },
+          tracks: [{ mid: '0', trackName: 'u10-audio-1' }],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const creds = {
+    appId: 'cf-app-999',
+    appToken: 'cf-secret-xyz',
+    policy: 'auto' as const,
+  };
+  const created = await createCloudflareSfuSession(creds, undefined, mockFetch);
+  assert.equal(created.sessionId, 'cf_session_abcdef12');
+
+  const added = await addCloudflareSfuTracks(
+    creds,
+    created.sessionId,
+    {
+      tracks: [{ location: 'local', mid: '0', trackName: 'u10-audio-1' }],
+    },
+    mockFetch,
+  );
+  assert.equal(added.requiresImmediateRenegotiation, true);
+
+  await renegotiateCloudflareSfuSession(
+    creds,
+    created.sessionId,
+    { type: 'answer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' },
+    mockFetch,
+  );
+  await closeCloudflareSfuTracks(
+    creds,
+    created.sessionId,
+    { tracks: [{ mid: '0' }], force: true },
+    mockFetch,
+  );
+
+  assert.deepEqual(
+    requests.map((r) => `${r.method} ${r.url}`),
+    [
+      'POST https://rtc.live.cloudflare.com/v1/apps/cf-app-999/sessions/new',
+      'POST https://rtc.live.cloudflare.com/v1/apps/cf-app-999/sessions/cf_session_abcdef12/tracks/new',
+      'PUT https://rtc.live.cloudflare.com/v1/apps/cf-app-999/sessions/cf_session_abcdef12/renegotiate',
+      'PUT https://rtc.live.cloudflare.com/v1/apps/cf-app-999/sessions/cf_session_abcdef12/tracks/close',
+    ],
+  );
+  for (const r of requests) {
+    assert.equal(r.auth, 'Bearer cf-secret-xyz');
+  }
+});
+
+test('Pulse Admin API Integrations Hub: SSRF/URL sanitization, DB+env secret precedence, and live tester', async () => {
+  // 1. Private / local hostnames and IPv4/IPv6 ranges are strictly blocked
+  assert.equal(isBlockedPrivateHostname('localhost'), true);
+  assert.equal(isBlockedPrivateHostname('127.0.0.1'), true);
+  assert.equal(isBlockedPrivateHostname('169.254.169.254'), true);
+  assert.equal(isBlockedPrivateHostname('10.0.0.5'), true);
+  assert.equal(isBlockedPrivateHostname('192.168.1.10'), true);
+  assert.equal(isBlockedPrivateHostname('172.16.0.1'), true);
+  assert.equal(isBlockedPrivateHostname('fd00::1'), true);
+  assert.equal(isBlockedPrivateHostname('cdn.pulse.example.com'), false);
+
+  // 2. Public HTTPS CDN origin, Metered domain, and TURN URI sanitization
+  assert.equal(
+    sanitizePublicHttpsOrigin('https://cdn.pulse.example.com/assets/'),
+    'https://cdn.pulse.example.com/assets',
+  );
+  assert.throws(() => sanitizePublicHttpsOrigin('http://cdn.pulse.example.com'), /https:\/\//);
+  assert.throws(() => sanitizePublicHttpsOrigin('https://169.254.169.254/latest'), /public hostname/);
+  assert.throws(() => sanitizePublicHttpsOrigin('https://user:pass@cdn.pulse.example.com'), /credentials/);
+
+  assert.equal(sanitizeMeteredDomain('MyApp.Metered.Live'), 'myapp.metered.live');
+  assert.throws(() => sanitizeMeteredDomain('127.0.0.1'), /public hostname/);
+
+  assert.equal(
+    sanitizeTurnUrls('turn:turn.example.com:3478, turns:turn.example.com:5349?transport=tcp'),
+    'turn:turn.example.com:3478,turns:turn.example.com:5349?transport=tcp',
+  );
+  assert.throws(() => sanitizeTurnUrls('https://not-turn.example.com'), /Invalid TURN\/STUN URL/);
+
+  // 3. Encrypted DB settings override process.env while never returning plaintext secrets in summary
+  const encryptedToken = encryptSecret('db-secret-cf-token');
+  const { effectiveEnv, summary } = resolveIntegrationsFromSettingsAndEnv(
+    {
+      cfRealtimeAppId: 'db-app-id',
+      cfRealtimeAppTokenEnc: encryptedToken,
+      cfRealtimeMode: 'always',
+      cdnBaseUrl: 'https://cdn.pulse.example.com',
+    },
+    {
+      CLOUDFLARE_REALTIME_APP_ID: 'env-app-id',
+      CLOUDFLARE_REALTIME_APP_TOKEN: 'env-secret',
+      CLOUDFLARE_TURN_KEY_ID: 'env-turn-id',
+      CLOUDFLARE_TURN_API_TOKEN: 'env-turn-token',
+    },
+  );
+  assert.equal(effectiveEnv['CLOUDFLARE_REALTIME_APP_ID'], 'db-app-id');
+  assert.equal(effectiveEnv['CLOUDFLARE_REALTIME_APP_TOKEN'], 'db-secret-cf-token');
+  assert.equal(effectiveEnv['CLOUDFLARE_REALTIME_MODE'], 'always');
+  assert.equal(summary.cfRealtimeSource, 'database');
+  assert.equal(summary.cfRealtimeTokenConfigured, true);
+  assert.equal(summary.cfTurnSource, 'env');
+  assert.equal(summary.cdnSource, 'database');
+  assert.ok(!JSON.stringify(summary).includes('db-secret-cf-token'));
+  assert.ok(!JSON.stringify(summary).includes('env-turn-token'));
+
+  // 4. Connection tester verifies Cloudflare SFU, Cloudflare TURN, custom TURN, and CDN with mocked fetch
+  const mockTesterFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/sessions/new')) {
+      return new Response(JSON.stringify({ sessionId: 'cf_test_session_123456' }), { status: 201 });
+    }
+    if (url.includes('/generate-ice-servers')) {
+      return new Response(
+        JSON.stringify({
+          iceServers: [{ urls: ['turn:turn.cloudflare.com:3478?transport=udp'] }],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(null, { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const sfRes = await testIntegrationConnection('cloudflare_realtime', effectiveEnv, mockTesterFetch);
+  assert.equal(sfRes.ok, true);
+  assert.ok(sfRes.message.includes('connected'));
+
+  const turnRes = await testIntegrationConnection('cloudflare_turn', effectiveEnv, mockTesterFetch);
+  assert.equal(turnRes.ok, true);
+  assert.ok(turnRes.details?.includes('1 Anycast'));
+
+  const cdnRes = await testIntegrationConnection('cdn', effectiveEnv, mockTesterFetch);
+  assert.equal(cdnRes.ok, true);
+  assert.ok(cdnRes.message.includes('HTTP 200'));
+});
+
+
+
 
 
