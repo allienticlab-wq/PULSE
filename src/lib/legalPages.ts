@@ -15,7 +15,7 @@ export interface LegalPageContext {
 
 function renderShell(title: string, ctx: LegalPageContext, bodyHtml: string): string {
   const safeApp = escapeHtml(ctx.appName || 'Pulse Messenger');
-  const safeDomain = escapeHtml(ctx.appDomain || 'pulse.xperiserv.in');
+  const safeDomain = escapeHtml(ctx.appDomain || 'pulse.allienticlab.in');
   const safeTitle = escapeHtml(title);
 
   return `<!doctype html>
@@ -81,7 +81,7 @@ function renderShell(title: string, ctx: LegalPageContext, bodyHtml: string): st
       <span class="pill">${safeApp} · ${safeDomain}</span>
       ${bodyHtml}
     </main>
-    <footer>${safeApp} (${safeDomain}) · Package ID: in.xperiserv.pulse</footer>
+    <footer>${safeApp} (${safeDomain}) · Package ID: in.allienticlab.pulse</footer>
   </div>
 </body>
 </html>`;
@@ -89,8 +89,8 @@ function renderShell(title: string, ctx: LegalPageContext, bodyHtml: string): st
 
 export function renderPrivacyPolicyHtml(ctx: LegalPageContext): string {
   const safeApp = escapeHtml(ctx.appName || 'Pulse Messenger');
-  const safeDomain = escapeHtml(ctx.appDomain || 'pulse.xperiserv.in');
-  const safeEmail = escapeHtml(ctx.supportEmail || 'info@mailsystem.xperiserv.in');
+  const safeDomain = escapeHtml(ctx.appDomain || 'pulse.allienticlab.in');
+  const safeEmail = escapeHtml(ctx.supportEmail || 'support@allienticlab.in');
 
   return renderShell(
     'Privacy Policy',
@@ -126,7 +126,7 @@ export function renderPrivacyPolicyHtml(ctx: LegalPageContext): string {
 
 export function renderTermsHtml(ctx: LegalPageContext): string {
   const safeApp = escapeHtml(ctx.appName || 'Pulse Messenger');
-  const safeEmail = escapeHtml(ctx.supportEmail || 'info@mailsystem.xperiserv.in');
+  const safeEmail = escapeHtml(ctx.supportEmail || 'support@allienticlab.in');
 
   return renderShell(
     'Terms of Service & Community Safety',
@@ -153,7 +153,7 @@ export function renderTermsHtml(ctx: LegalPageContext): string {
 
 export function renderAccountDeletionHtml(ctx: LegalPageContext): string {
   const safeApp = escapeHtml(ctx.appName || 'Pulse Messenger');
-  const safeEmail = escapeHtml(ctx.supportEmail || 'info@mailsystem.xperiserv.in');
+  const safeEmail = escapeHtml(ctx.supportEmail || 'support@allienticlab.in');
 
   return renderShell(
     'Account & Data Deletion',

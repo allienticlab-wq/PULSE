@@ -25,6 +25,7 @@ export const users = pgTable('users', {
   locale: text('locale').default('en').notNull(),
   chatWallpaper: text('chat_wallpaper').default('default').notNull(),
   role: text('role').default('user').notNull(), // 'admin' | 'user'
+  verified: boolean('verified').default(false).notNull(),
   isSuspended: boolean('is_suspended').default(false).notNull(),
   suspendedReason: text('suspended_reason').default('').notNull(),
   warningCount: integer('warning_count').default(0).notNull(),
@@ -780,7 +781,7 @@ export const authSessions = pgTable(
 export const systemSettings = pgTable('system_settings', {
   id: integer('id').primaryKey().default(1),
   appName: text('app_name').default('Pulse').notNull(),
-  appDomain: text('app_domain').default('pulse.xperiserv.in').notNull(),
+  appDomain: text('app_domain').default('pulse.allienticlab.in').notNull(),
   registrationOpen: boolean('registration_open').default(true).notNull(),
   maintenanceMode: boolean('maintenance_mode').default(false).notNull(),
   maintenanceNotice: text('maintenance_notice').default('').notNull(),

@@ -57,6 +57,7 @@ import { Avatar } from './Avatar.tsx';
 import { MessageBubble, QUICK_REACTIONS } from './MessageBubble.tsx';
 import { ChatHeaderAccentPopover } from './AccentThemePicker.tsx';
 import { VoiceRecorderWidget } from './VoiceRecorderWidget.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 import {
   AttachmentMenu,
   ContactShareModal,
@@ -840,6 +841,9 @@ export function ChatThread({
                 <h2 className="font-display font-semibold text-[15px] text-[#0F172A] dark:text-[#F8FAFC] truncate">
                   {conversation.title}
                 </h2>
+                {conversation.type === 'dm' && conversation.otherUser?.verified && (
+                  <VerifiedBadge size="sm" />
+                )}
                 {conversation.type === 'dm' && isE2eeActive && (
                   <Lock
                     className="sm:hidden w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0"

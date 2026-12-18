@@ -44,6 +44,7 @@ import { Avatar } from './Avatar.tsx';
 import { PRESET_AVATARS } from './AuthGate.tsx';
 import { WallpaperGallery } from './WallpaperPicker.tsx';
 import { AccentThemeGallery } from './AccentThemePicker.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 export type SettingsSection =
   | 'profile'
@@ -949,9 +950,12 @@ export function SettingsView({
               <div className="flex items-center gap-4">
                 <Avatar name={displayName || user.displayName} src={avatarUrl} size="xl" />
                 <div>
-                  <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                    Avatar photo
-                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                      {displayName || user.displayName}
+                    </p>
+                    {user.verified && <VerifiedBadge size="sm" />}
+                  </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     Pick a studio portrait or use your initials
                   </p>
@@ -1447,8 +1451,9 @@ export function SettingsView({
                         <div className="flex items-center gap-2.5 min-w-0">
                           <Avatar name={b.displayName} src={b.avatarUrl} size="sm" />
                           <div className="min-w-0">
-                            <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                              {b.displayName}
+                            <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate flex items-center gap-1">
+                              <span className="truncate">{b.displayName}</span>
+                              {b.verified && <VerifiedBadge size="xs" />}
                             </p>
                             {b.username && (
                               <p className="text-xs font-mono text-slate-400 truncate">

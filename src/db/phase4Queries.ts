@@ -262,6 +262,7 @@ export async function listBlockedUsers(userId: number): Promise<BlockedUserDTO[]
     displayName: row.user.displayName,
     username: row.user.username ?? null,
     avatarUrl: row.user.avatarUrl ?? null,
+    verified: Boolean(row.user.verified),
     blockedAt: row.blockedAt.toISOString(),
   }));
 }

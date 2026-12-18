@@ -13,6 +13,7 @@ export interface UserProfile {
   locale: string;
   chatWallpaper?: string;
   role?: 'admin' | 'user';
+  verified?: boolean;
   isSuspended?: boolean;
   suspendedReason?: string;
   warningCount?: number;
@@ -44,6 +45,7 @@ export interface ReplyPreviewDTO {
   id: number;
   senderId: number;
   senderName: string;
+  senderVerified?: boolean;
   type: string;
   body: string;
   deletedForEveryoneAt: string | null;
@@ -106,6 +108,7 @@ export interface ContactCardMetadata {
   phone?: string | null;
   email?: string | null;
   avatarUrl?: string | null;
+  verified?: boolean;
 }
 
 export interface StickerGifMetadata {
@@ -122,6 +125,7 @@ export interface MessageDTO {
   senderId: number;
   senderName: string;
   senderAvatarUrl: string | null;
+  senderVerified?: boolean;
   type: MessageType;
   body: string;
   encrypted?: boolean;
@@ -149,6 +153,7 @@ export interface GroupMemberDTO {
   displayName: string;
   username: string | null;
   avatarUrl: string | null;
+  verified?: boolean;
   role: 'owner' | 'admin' | 'member';
   online: boolean;
   joinedAt: string;
@@ -218,6 +223,7 @@ export interface SearchMessageHitDTO {
   conversationTitle: string;
   senderId: number;
   senderName: string;
+  senderVerified?: boolean;
   body: string;
   createdAt: string;
 }
@@ -231,6 +237,7 @@ export interface CallParticipantDTO {
   displayName: string;
   username: string | null;
   avatarUrl: string | null;
+  verified?: boolean;
   status: CallParticipantStatus;
   muted: boolean;
   videoEnabled: boolean;
@@ -244,9 +251,11 @@ export interface CallSessionDTO {
   conversationId: number;
   conversationTitle: string;
   conversationAvatarUrl: string | null;
+  conversationVerified?: boolean;
   initiatorId: number;
   initiatorName: string;
   initiatorAvatarUrl: string | null;
+  initiatorVerified?: boolean;
   kind: CallKind;
   status: CallStatus;
   isGroup: boolean;
@@ -281,6 +290,7 @@ export interface StatusViewerDTO {
   displayName: string;
   username: string | null;
   avatarUrl: string | null;
+  verified?: boolean;
   viewedAt: string;
 }
 
@@ -290,6 +300,7 @@ export interface StatusStoryDTO {
   authorName: string;
   authorUsername: string | null;
   authorAvatarUrl: string | null;
+  authorVerified?: boolean;
   kind: StatusKind;
   caption: string;
   background: StatusBackgroundKey;
@@ -308,6 +319,7 @@ export interface StatusAuthorGroupDTO {
   displayName: string;
   username: string | null;
   avatarUrl: string | null;
+  verified?: boolean;
   isOwn: boolean;
   latestAt: string;
   unseenCount: number;
@@ -372,6 +384,7 @@ export interface BlockedUserDTO {
   displayName: string;
   username: string | null;
   avatarUrl: string | null;
+  verified?: boolean;
   blockedAt: string;
 }
 
@@ -491,6 +504,7 @@ export interface AdminIntegrationTestResultDTO {
 export interface AdminOverviewStatsDTO {
   totalUsers: number;
   adminCount: number;
+  verifiedUsers?: number;
   suspendedUsers: number;
   warnedUsers: number;
   onlineUsers: number;
@@ -522,6 +536,7 @@ export interface AdminUserRowDTO {
   phone: string | null;
   avatarUrl: string | null;
   role: 'admin' | 'user';
+  verified: boolean;
   isSuspended: boolean;
   suspendedReason: string;
   warningCount: number;
@@ -541,9 +556,11 @@ export interface AdminSafetyReportDTO {
   reporterId: number;
   reporterName: string;
   reporterEmail: string;
+  reporterVerified?: boolean;
   targetUserId: number | null;
   targetName: string;
   targetEmail: string;
+  targetVerified?: boolean;
   targetSuspended: boolean;
   targetWarningCount: number;
   targetReportCount: number;

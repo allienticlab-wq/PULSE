@@ -28,6 +28,7 @@ import {
   resolveAudioDurationSec,
 } from '../lib/voiceRecorder.ts';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 interface RichMessageContentProps {
   message: MessageDTO;
@@ -466,7 +467,10 @@ export function RichMessageContent({
         >
           <Avatar name={contact.displayName || 'Contact'} src={contact.avatarUrl} size="sm" />
           <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium truncate">{contact.displayName}</p>
+            <p className="text-sm font-medium truncate flex items-center gap-1">
+              <span className="truncate">{contact.displayName}</span>
+              {contact.verified && <VerifiedBadge size="xs" />}
+            </p>
             <p
               className={`text-xs truncate ${
                 isOwn ? 'text-indigo-100/80' : 'text-slate-500 dark:text-slate-400'

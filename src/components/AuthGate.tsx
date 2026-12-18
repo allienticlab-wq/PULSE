@@ -53,7 +53,7 @@ export function AuthGate({
 }: AuthGateProps) {
   const [publicConfig, setPublicConfig] = useState<PublicConfig>({
     appName: 'Pulse',
-    appDomain: 'pulse.xperiserv.in',
+    appDomain: 'pulse.allienticlab.in',
     registrationOpen: true,
     maintenanceNotice: '',
     smtpConfigured: false,
@@ -86,7 +86,7 @@ export function AuthGate({
         if (data) {
           setPublicConfig({
             appName: data.appName || 'Pulse',
-            appDomain: data.appDomain || 'pulse.xperiserv.in',
+            appDomain: data.appDomain || 'pulse.allienticlab.in',
             registrationOpen: data.registrationOpen !== false,
             maintenanceNotice: data.maintenanceNotice || '',
             smtpConfigured: Boolean(data.smtpConfigured),
@@ -344,7 +344,7 @@ export function AuthGate({
                           required
                           value={email}
                           onChange={(e) => setEmail(e.target.value)}
-                          placeholder="you@xperiserv.in"
+                          placeholder="you@allienticlab.in"
                           className="w-full pl-10 pr-3.5 py-3 rounded-xl bg-slate-50 dark:bg-[#090E1A] border border-slate-200 dark:border-slate-800 text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-slate-400 focus:outline-none focus:border-indigo-500"
                         />
                       </div>

@@ -50,6 +50,7 @@ export async function listActiveStatusFeed(viewerUserId: number): Promise<{
         authorName: users.displayName,
         authorUsername: users.username,
         authorAvatarUrl: users.avatarUrl,
+        authorVerified: users.verified,
       })
       .from(statusStories)
       .innerJoin(users, eq(statusStories.userId, users.id))
@@ -69,6 +70,7 @@ export async function listActiveStatusFeed(viewerUserId: number): Promise<{
         displayName: users.displayName,
         username: users.username,
         avatarUrl: users.avatarUrl,
+        verified: users.verified,
       })
       .from(statusViews)
       .innerJoin(users, eq(statusViews.viewerId, users.id))
@@ -97,6 +99,7 @@ export async function listActiveStatusFeed(viewerUserId: number): Promise<{
         authorName: row.authorName,
         authorUsername: row.authorUsername,
         authorAvatarUrl: row.authorAvatarUrl,
+        authorVerified: Boolean(row.authorVerified),
         kind: s.kind as StatusKind,
         caption: s.caption,
         background: (s.background as StatusBackgroundKey) || 'indigo',
@@ -115,6 +118,7 @@ export async function listActiveStatusFeed(viewerUserId: number): Promise<{
                 displayName: v.displayName,
                 username: v.username,
                 avatarUrl: v.avatarUrl,
+                verified: Boolean(v.verified),
                 viewedAt: v.viewedAt.toISOString(),
               })),
             }
@@ -131,6 +135,7 @@ export async function listActiveStatusFeed(viewerUserId: number): Promise<{
             displayName: row.authorName,
             username: row.authorUsername,
             avatarUrl: row.authorAvatarUrl,
+            verified: Boolean(row.authorVerified),
             isOwn: false,
             latestAt: dto.createdAt,
             unseenCount: hasViewed ? 0 : 1,
@@ -218,6 +223,7 @@ export async function createStatusStory(input: {
         displayName: users.displayName,
         username: users.username,
         avatarUrl: users.avatarUrl,
+        verified: users.verified,
       })
       .from(users)
       .where(eq(users.id, input.userId))
@@ -229,6 +235,7 @@ export async function createStatusStory(input: {
       authorName: author?.displayName ?? 'Pulse User',
       authorUsername: author?.username ?? null,
       authorAvatarUrl: author?.avatarUrl ?? null,
+      authorVerified: Boolean(author?.verified),
       kind: created.kind as StatusKind,
       caption: created.caption,
       background: created.background as StatusBackgroundKey,
@@ -313,6 +320,7 @@ export async function getStatusStoryViewers(
         displayName: users.displayName,
         username: users.username,
         avatarUrl: users.avatarUrl,
+        verified: users.verified,
       })
       .from(statusViews)
       .innerJoin(users, eq(statusViews.viewerId, users.id))
@@ -324,6 +332,7 @@ export async function getStatusStoryViewers(
       displayName: r.displayName,
       username: r.username,
       avatarUrl: r.avatarUrl,
+      verified: Boolean(r.verified),
       viewedAt: r.viewedAt.toISOString(),
     }));
   } catch (error) {

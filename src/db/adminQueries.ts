@@ -368,7 +368,7 @@ export async function getSystemSettingsRow(): Promise<typeof systemSettings.$inf
     .values({
       id: 1,
       appName: 'Pulse',
-      appDomain: 'pulse.xperiserv.in',
+      appDomain: 'pulse.allienticlab.in',
       registrationOpen: true,
       maintenanceNotice: '',
       maxUploadMb: 25,
@@ -857,6 +857,7 @@ export async function getAdminOverviewStats(
   const [
     [totalUsersRow],
     [adminCountRow],
+    [verifiedUsersRow],
     [suspendedRow],
     [warnedRow],
     [totalConvsRow],
@@ -874,6 +875,7 @@ export async function getAdminOverviewStats(
   ] = await Promise.all([
     db.select({ cnt: count() }).from(users),
     db.select({ cnt: count() }).from(users).where(eq(users.role, 'admin')),
+    db.select({ cnt: count() }).from(users).where(eq(users.verified, true)),
     db.select({ cnt: count() }).from(users).where(eq(users.isSuspended, true)),
     db.select({ cnt: count() }).from(users).where(gt(users.warningCount, 0)),
     db.select({ cnt: count() }).from(conversations),
@@ -916,6 +918,7 @@ export async function getAdminOverviewStats(
   return {
     totalUsers: totalUsersRow?.cnt ?? 0,
     adminCount: adminCountRow?.cnt ?? 0,
+    verifiedUsers: verifiedUsersRow?.cnt ?? 0,
     suspendedUsers: suspendedRow?.cnt ?? 0,
     warnedUsers: warnedRow?.cnt ?? 0,
     onlineUsers: onlineUserIds.size,
@@ -942,7 +945,7 @@ export async function getAdminOverviewStats(
 
 export async function listAdminUsers(
   search: string,
-  filter: 'all' | 'admins' | 'suspended' | 'online' | 'warned',
+  filter: 'all' | 'admins' | 'verified' | 'suspended' | 'online' | 'warned',
   onlineUserIds: Set<number>,
 ): Promise<AdminUserRowDTO[]> {
   const trimmed = search.trim();
@@ -959,6 +962,7 @@ export async function listAdminUsers(
     );
   }
   if (filter === 'admins') conditions.push(eq(users.role, 'admin'));
+  if (filter === 'verified') conditions.push(eq(users.verified, true));
   if (filter === 'suspended') conditions.push(eq(users.isSuspended, true));
   if (filter === 'warned') conditions.push(gt(users.warningCount, 0));
 
@@ -1002,6 +1006,7 @@ export async function listAdminUsers(
     phone: row.phone ?? null,
     avatarUrl: row.avatarUrl ?? null,
     role: row.role === 'admin' ? 'admin' : 'user',
+    verified: Boolean(row.verified),
     isSuspended: row.isSuspended,
     suspendedReason: row.suspendedReason ?? '',
     warningCount: row.warningCount ?? 0,
@@ -1025,7 +1030,12 @@ export async function listAdminUsers(
 export async function adminUpdateUser(
   adminId: number,
   targetUserId: number,
-  patch: { role?: 'admin' | 'user'; isSuspended?: boolean; suspendedReason?: string },
+  patch: {
+    role?: 'admin' | 'user';
+    verified?: boolean;
+    isSuspended?: boolean;
+    suspendedReason?: string;
+  },
 ): Promise<typeof users.$inferSelect> {
   if (adminId === targetUserId) {
     if (patch.role === 'user') {
@@ -1041,6 +1051,7 @@ export async function adminUpdateUser(
 
   const updates: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
   if (patch.role !== undefined) updates.role = patch.role;
+  if (patch.verified !== undefined) updates.verified = patch.verified;
   if (patch.isSuspended !== undefined) {
     updates.isSuspended = patch.isSuspended;
     updates.suspendedReason = patch.isSuspended
@@ -1060,6 +1071,9 @@ export async function adminUpdateUser(
 
   const summaryParts: string[] = [];
   if (patch.role !== undefined) summaryParts.push(`role -> ${patch.role}`);
+  if (patch.verified !== undefined) {
+    summaryParts.push(patch.verified ? 'verified account' : 'removed verification mark');
+  }
   if (patch.isSuspended !== undefined) {
     summaryParts.push(
       patch.isSuspended
@@ -1068,9 +1082,18 @@ export async function adminUpdateUser(
     );
   }
 
+  const action =
+    patch.isSuspended !== undefined
+      ? 'user.status_changed'
+      : patch.verified !== undefined && patch.role === undefined
+        ? patch.verified
+          ? 'user.verified'
+          : 'user.unverified'
+        : 'user.role_changed';
+
   await recordAdminAudit({
     adminId,
-    action: patch.isSuspended !== undefined ? 'user.status_changed' : 'user.role_changed',
+    action,
     targetType: 'user',
     targetId: targetUserId,
     summary: `${updated.email}: ${summaryParts.join(', ')}`,
@@ -1200,9 +1223,11 @@ async function hydrateSafetyReports(
       reporterId: r.reporterId,
       reporterName: reporter?.displayName ?? 'Unknown',
       reporterEmail: reporter?.email ?? '',
+      reporterVerified: Boolean(reporter?.verified),
       targetUserId: r.targetUserId,
       targetName: target?.displayName ?? 'Unknown',
       targetEmail: target?.email ?? '',
+      targetVerified: Boolean(target?.verified),
       targetSuspended: target?.isSuspended ?? false,
       targetWarningCount: target?.warningCount ?? 0,
       targetReportCount: r.targetUserId !== null ? (targetCountMap.get(r.targetUserId) ?? 1) : 0,

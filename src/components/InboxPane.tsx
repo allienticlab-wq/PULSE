@@ -17,6 +17,7 @@ import { authFetch } from '../lib/firebase.ts';
 import { formatConversationDate, formatMessagePreview } from '../lib/offlineQueue.ts';
 import { Avatar } from './Avatar.tsx';
 import { MessageTick } from './MessageBubble.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 type InboxFilter = 'all' | 'unread' | 'groups' | 'pinned';
 
@@ -385,8 +386,11 @@ export const InboxPane = memo(function InboxPane({
 
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-display font-semibold text-[15px] sm:text-sm text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                      {conv.title}
+                    <span className="inline-flex items-center gap-1 min-w-0">
+                      <span className="font-display font-semibold text-[15px] sm:text-sm text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                        {conv.title}
+                      </span>
+                      {conv.type === 'dm' && conv.otherUser?.verified && <VerifiedBadge size="xs" />}
                     </span>
                     <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
                       {conv.lastMessage
@@ -506,7 +510,11 @@ export const InboxPane = memo(function InboxPane({
                       </span>
                     </div>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
-                      {hit.senderName}: {hit.body}
+                      <span className="inline-flex items-center gap-0.5 font-medium text-slate-600 dark:text-slate-300">
+                        <span>{hit.senderName}</span>
+                        {hit.senderVerified && <VerifiedBadge size="xs" />}
+                      </span>
+                      : {hit.body}
                     </p>
                   </button>
                 ))}

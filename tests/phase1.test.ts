@@ -195,6 +195,7 @@ test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth
   assert.equal(publicCfgRes.status, 200);
   const publicCfg = await publicCfgRes.json();
   assert.equal(typeof publicCfg.appDomain, 'string');
+  assert.equal(publicCfg.appDomain, 'pulse.allienticlab.in');
   assert.equal(publicCfg.smtpPass, undefined);
   assert.equal(publicCfg.smtpPassEnc, undefined);
   assert.equal(typeof publicCfg.appConfig?.callsEnabled, 'boolean');
@@ -389,7 +390,7 @@ test('Pulse Email OTP crypto, SMTP secret encryption, and QR ID payload parsing'
   assert.equal(decryptSecret(''), '');
 
   // 3. Pulse ID QR & @username parser supports URLs, deep links, and raw handles
-  assert.equal(extractUsernameFromQrPayload('https://pulse.xperiserv.in/?u=swayam_dev'), 'swayam_dev');
+  assert.equal(extractUsernameFromQrPayload('https://pulse.allienticlab.in/?u=swayam_dev'), 'swayam_dev');
   assert.equal(extractUsernameFromQrPayload('pulse://user/@nordic_ink'), 'nordic_ink');
   assert.equal(extractUsernameFromQrPayload('@Alex_42'), 'alex_42');
   assert.equal(extractUsernameFromQrPayload('maya_l'), 'maya_l');
@@ -518,8 +519,8 @@ test('Admin security helpers: CSV formula neutralization and HTTP URL sanitizati
 
   // Only allow safe http/https URLs for Android distribution downloads (rejects invalid schemes)
   assert.equal(
-    sanitizeHttpUrl('https://pulse.xperiserv.in/downloads/pulse-android.apk'),
-    'https://pulse.xperiserv.in/downloads/pulse-android.apk',
+    sanitizeHttpUrl('https://pulse.allienticlab.in/downloads/pulse-android.apk'),
+    'https://pulse.allienticlab.in/downloads/pulse-android.apk',
   );
   assert.throws(() => sanitizeHttpUrl('javascript:alert(1)'), /http:\/\/ or https:\/\//);
   assert.throws(
@@ -1141,7 +1142,72 @@ test('Pulse Admin API Integrations Hub: SSRF/URL sanitization, DB+env secret pre
   assert.ok(cdnRes.message.includes('HTTP 200'));
 });
 
+test('Pulse ICE/TURN cache invalidates on credential changes, supports forceRefresh, and avoids long stale fallback locks', async () => {
+  resetIceServerCache();
+  let cfCalls = 0;
+  let shouldFailCf = false;
 
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (shouldFailCf) {
+      return new Response(JSON.stringify({ error: 'temporary outage' }), { status: 503 });
+    }
+    cfCalls += 1;
+    const keyTag = url.includes('key-B') ? 'user-B' : 'user-A';
+    return new Response(
+      JSON.stringify({
+        iceServers: {
+          urls: ['turn:turn.cloudflare.com:3478?transport=udp'],
+          username: keyTag,
+          credential: `cred-${cfCalls}`,
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as unknown as typeof fetch;
 
+  // 1. Different credentials immediately miss previous cache without waiting for TTL
+  const resA = await resolveIceServersConfig({
+    env: { CLOUDFLARE_TURN_KEY_ID: 'key-A', CLOUDFLARE_TURN_API_TOKEN: 'tok-A' },
+    fetchImpl: mockFetch,
+  });
+  assert.equal(resA[1].username, 'user-A');
+  assert.equal(cfCalls, 1);
 
+  const resB = await resolveIceServersConfig({
+    env: { CLOUDFLARE_TURN_KEY_ID: 'key-B', CLOUDFLARE_TURN_API_TOKEN: 'tok-B' },
+    fetchImpl: mockFetch,
+  });
+  assert.equal(resB[1].username, 'user-B');
+  assert.equal(cfCalls, 2);
 
+  // 2. forceRefresh bypasses valid cache immediately (e.g. manual ICE restart)
+  const resBRefreshed = await resolveIceServersConfig({
+    env: { CLOUDFLARE_TURN_KEY_ID: 'key-B', CLOUDFLARE_TURN_API_TOKEN: 'tok-B' },
+    fetchImpl: mockFetch,
+    forceRefresh: true,
+  });
+  assert.equal(resBRefreshed[1].credential, 'cred-3');
+  assert.equal(cfCalls, 3);
+
+  // 3. Transient failure falls back cleanly and recovers immediately on forceRefresh
+  resetIceServerCache();
+  shouldFailCf = true;
+  const degraded = await resolveIceServersConfig({
+    env: { CLOUDFLARE_TURN_KEY_ID: 'key-A', CLOUDFLARE_TURN_API_TOKEN: 'tok-A' },
+    fetchImpl: mockFetch,
+  });
+  assert.ok(
+    degraded.some((s) => JSON.stringify(s.urls).includes('openrelay')),
+    'Degraded mode should provide fallback OpenRelay servers',
+  );
+
+  shouldFailCf = false;
+  const recovered = await resolveIceServersConfig({
+    env: { CLOUDFLARE_TURN_KEY_ID: 'key-A', CLOUDFLARE_TURN_API_TOKEN: 'tok-A' },
+    fetchImpl: mockFetch,
+    forceRefresh: true,
+  });
+  assert.equal(recovered[1].username, 'user-A');
+  resetIceServerCache();
+});

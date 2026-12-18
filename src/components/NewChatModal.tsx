@@ -18,6 +18,7 @@ import type { UserProfile } from '../shared/types.ts';
 import type { ThemeMode } from '../lib/theme.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 type ModalTab = 'search' | 'scan' | 'myqr';
 
@@ -33,7 +34,7 @@ export function extractUsernameFromQrPayload(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // Match URL query parameter ?u=<username> (e.g. https://pulse.xperiserv.in/?u=alex)
+  // Match URL query parameter ?u=<username> (e.g. https://pulse.allienticlab.in/?u=alex)
   try {
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       const parsed = new URL(trimmed);
@@ -482,8 +483,9 @@ export function NewChatModal({
                         online={person.online}
                       />
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                          {person.displayName}
+                        <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate flex items-center gap-1">
+                          <span className="truncate">{person.displayName}</span>
+                          {person.verified && <VerifiedBadge size="xs" />}
                         </p>
                         <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                           {person.username ? (
@@ -522,8 +524,9 @@ export function NewChatModal({
                   />
                 </div>
                 <div>
-                  <h4 className="font-display font-semibold text-base text-[#0F172A] dark:text-[#F8FAFC]">
-                    {scannedUser.displayName}
+                  <h4 className="font-display font-semibold text-base text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center justify-center gap-1.5">
+                    <span>{scannedUser.displayName}</span>
+                    {scannedUser.verified && <VerifiedBadge size="sm" />}
                   </h4>
                   {scannedUser.username && (
                     <p className="text-xs font-mono text-indigo-600 dark:text-indigo-400 mt-0.5">
@@ -633,7 +636,7 @@ export function NewChatModal({
                       type="text"
                       value={manualInput}
                       onChange={(e) => setManualInput(e.target.value)}
-                      placeholder="@username or https://pulse.xperiserv.in/?u=…"
+                      placeholder="@username or https://pulse.allienticlab.in/?u=…"
                       className="flex-1 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090E1A] border border-slate-200 dark:border-slate-800 text-xs font-mono focus:outline-none focus:border-indigo-500"
                     />
                     <button
@@ -656,8 +659,9 @@ export function NewChatModal({
             <div className="flex items-center gap-3">
               <Avatar name={currentUser.displayName} src={currentUser.avatarUrl} size="md" />
               <div className="text-left">
-                <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
-                  {currentUser.displayName}
+                <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1">
+                  <span>{currentUser.displayName}</span>
+                  {currentUser.verified && <VerifiedBadge size="xs" />}
                 </p>
                 <p className="text-xs font-mono text-indigo-600 dark:text-indigo-400">
                   {currentUser.username ? `@${currentUser.username}` : 'No @username set'}

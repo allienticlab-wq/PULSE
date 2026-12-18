@@ -1018,6 +1018,112 @@ export default function App() {
           }
         };
 
+        const onProfileUpdated = (updated: Partial<UserProfile> & { id?: number }) => {
+          if (!updated?.id) return;
+          if (profileRef.current?.id === updated.id) {
+            setProfile((prev) => (prev ? { ...prev, ...updated } : prev));
+          }
+        };
+
+        const onUserVerified = (payload: { userId?: number; verified?: boolean }) => {
+          const targetId = payload?.userId;
+          if (typeof targetId !== 'number' || typeof payload.verified !== 'boolean') return;
+          const nextVerified = payload.verified;
+
+          setProfile((prev) =>
+            prev && prev.id === targetId ? { ...prev, verified: nextVerified } : prev,
+          );
+
+          setConversations((prev) =>
+            prev.map((c) => {
+              const otherMatch = c.otherUser?.id === targetId;
+              const memberMatch = c.members.some((m) => m.userId === targetId);
+              if (!otherMatch && !memberMatch) return c;
+              return {
+                ...c,
+                otherUser:
+                  otherMatch && c.otherUser
+                    ? { ...c.otherUser, verified: nextVerified }
+                    : c.otherUser,
+                members: memberMatch
+                  ? c.members.map((m) =>
+                      m.userId === targetId ? { ...m, verified: nextVerified } : m,
+                    )
+                  : c.members,
+              };
+            }),
+          );
+
+          setMessagesByConv((prev) => {
+            let changed = false;
+            const next: Record<number, MessageDTO[]> = {};
+            for (const [cid, list] of Object.entries(prev)) {
+              let listChanged = false;
+              const updatedList = list.map((m) => {
+                const senderMatch = m.senderId === targetId;
+                const replyMatch = m.replyTo?.senderId === targetId;
+                if (!senderMatch && !replyMatch) return m;
+                listChanged = true;
+                return {
+                  ...m,
+                  senderVerified: senderMatch ? nextVerified : m.senderVerified,
+                  replyTo:
+                    replyMatch && m.replyTo
+                      ? { ...m.replyTo, senderVerified: nextVerified }
+                      : m.replyTo,
+                };
+              });
+              if (listChanged) changed = true;
+              next[Number(cid)] = listChanged ? updatedList : list;
+            }
+            return changed ? next : prev;
+          });
+
+          const patchCall = (c: CallSessionDTO): CallSessionDTO => {
+            const pMatch = c.participants.some((p) => p.userId === targetId);
+            const initMatch = c.initiatorId === targetId;
+            if (!pMatch && !initMatch) return c;
+            return {
+              ...c,
+              initiatorVerified: initMatch ? nextVerified : c.initiatorVerified,
+              conversationVerified:
+                !c.isGroup && pMatch && targetId !== profileRef.current?.id
+                  ? nextVerified
+                  : c.conversationVerified,
+              participants: pMatch
+                ? c.participants.map((p) =>
+                    p.userId === targetId ? { ...p, verified: nextVerified } : p,
+                  )
+                : c.participants,
+            };
+          };
+
+          setCallHistory((prev) => prev.map(patchCall));
+          setActiveCalls((prev) => prev.map(patchCall));
+          setActiveCallSession((prev) =>
+            prev ? { ...prev, call: patchCall(prev.call) } : prev,
+          );
+          setIncomingCall((prev) => (prev ? patchCall(prev) : prev));
+
+          setMyStories((prev) =>
+            prev.map((s) =>
+              s.userId === targetId ? { ...s, authorVerified: nextVerified } : s,
+            ),
+          );
+
+          setContactStatusGroups((prev) =>
+            prev.map((g) =>
+              g.userId === targetId
+                ? {
+                    ...g,
+                    verified: nextVerified,
+                    stories: g.stories.map((s) => ({ ...s, authorVerified: nextVerified })),
+                  }
+                : g,
+            ),
+          );
+        };
+
         const onMessageDeletedByAdmin = (payload: {
           conversationId?: number;
           messageId?: number;
@@ -1066,6 +1172,8 @@ export default function App() {
         socket.on('admin:report_new', onAdminReportNew);
         socket.on('admin:reports_refresh', onAdminReportsRefresh);
         socket.on('admin:warning', onAdminWarning);
+        socket.on('profile:updated', onProfileUpdated);
+        socket.on('user:verified', onUserVerified);
 
         cleanupListeners = () => {
           socket.off('connect', onConnect);
@@ -1092,6 +1200,8 @@ export default function App() {
           socket.off('admin:report_new', onAdminReportNew);
           socket.off('admin:reports_refresh', onAdminReportsRefresh);
           socket.off('admin:warning', onAdminWarning);
+          socket.off('profile:updated', onProfileUpdated);
+          socket.off('user:verified', onUserVerified);
         };
 
         if (socket.connected) onConnect();

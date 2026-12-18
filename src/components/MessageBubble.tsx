@@ -19,6 +19,7 @@ import {
 import type { MessageDTO, MessageTickStatus } from '../shared/types.ts';
 import { formatMessagePreview, formatMessageTime } from '../lib/offlineQueue.ts';
 import { RichMessageContent } from './RichMessageContent.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 export const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '🙏', '🔥'];
 
@@ -249,8 +250,9 @@ export const MessageBubble = memo(function MessageBubble({
         >
           {/* Group Sender Name */}
           {isGroup && !isOwn && (
-            <p className="mb-1 text-xs font-display font-semibold text-indigo-600 dark:text-indigo-400">
-              {message.senderName}
+            <p className="mb-1 text-xs font-display font-semibold text-indigo-600 dark:text-indigo-400 inline-flex items-center gap-1">
+              <span>{message.senderName}</span>
+              {message.senderVerified && <VerifiedBadge size="xs" />}
             </p>
           )}
 
@@ -279,7 +281,8 @@ export const MessageBubble = memo(function MessageBubble({
             >
               <div className="font-medium truncate flex items-center gap-1">
                 <CornerUpLeft className="w-3 h-3 shrink-0 opacity-75" />
-                <span>{message.replyTo.senderName}</span>
+                <span className="truncate">{message.replyTo.senderName}</span>
+                {message.replyTo.senderVerified && <VerifiedBadge size="xs" />}
               </div>
               <p className="truncate opacity-80 mt-0.5">
                 {message.replyTo.deletedForEveryoneAt

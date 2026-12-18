@@ -16,6 +16,7 @@ import type { ContactCardMetadata, LocationMetadata, UserProfile } from '../shar
 import { authFetch } from '../lib/firebase.ts';
 import { PULSE_GIFS, PULSE_STICKERS, type StickerGifItem } from '../lib/stickers.ts';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 export function AttachmentMenu({
   open,
@@ -529,6 +530,7 @@ export function ContactShareModal({
                   phone: u.phone,
                   email: u.email,
                   avatarUrl: u.avatarUrl,
+                  verified: Boolean(u.verified),
                 });
                 onClose();
               }}
@@ -537,8 +539,11 @@ export function ContactShareModal({
               <div className="flex items-center gap-3 min-w-0">
                 <Avatar name={u.displayName} src={u.avatarUrl} size="sm" />
                 <div className="min-w-0">
-                  <p className="text-sm font-medium truncate">
-                    {u.displayName} {u.id === currentUser.id ? '(You)' : ''}
+                  <p className="text-sm font-medium truncate flex items-center gap-1">
+                    <span className="truncate">
+                      {u.displayName} {u.id === currentUser.id ? '(You)' : ''}
+                    </span>
+                    {u.verified && <VerifiedBadge size="xs" />}
                   </p>
                   <p className="text-xs text-slate-500 truncate">
                     {u.username ? `@${u.username}` : u.email}

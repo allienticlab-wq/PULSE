@@ -72,6 +72,7 @@ export function mapUserRow(
     locale: row.locale,
     chatWallpaper: forSelf ? (row.chatWallpaper ?? 'default') : undefined,
     role: row.role === 'admin' ? 'admin' : 'user',
+    verified: Boolean(row.verified),
     isSuspended: forSelf ? row.isSuspended : undefined,
     suspendedReason: forSelf ? row.suspendedReason : undefined,
     warningCount: forSelf ? row.warningCount : undefined,
@@ -696,6 +697,7 @@ async function hydrateMessages(
       senderId: msg.senderId,
       senderName: sender?.displayName ?? 'Pulse User',
       senderAvatarUrl: sender?.avatarUrl ?? null,
+      senderVerified: Boolean(sender?.verified),
       type: (msg.type || 'text') as MessageType,
       body: msg.deletedForEveryoneAt ? '' : msg.body,
       encrypted: Boolean(msg.encrypted),
@@ -711,6 +713,7 @@ async function hydrateMessages(
             id: replyTarget.id,
             senderId: replyTarget.senderId,
             senderName: replySender?.displayName ?? 'Pulse User',
+            senderVerified: Boolean(replySender?.verified),
             type: replyTarget.type,
             body: replyTarget.deletedForEveryoneAt
               ? ''
@@ -863,6 +866,7 @@ export async function listConversationsForUser(
         displayName: entry.user.displayName,
         username: entry.user.username ?? null,
         avatarUrl: entry.user.avatarUrl ?? null,
+        verified: Boolean(entry.user.verified),
         role: (entry.role as 'owner' | 'admin' | 'member') ?? 'member',
         online: entry.user.showLastSeen ? onlineUserIds.has(entry.user.id) : false,
         joinedAt: toIso(entry.joinedAt),
@@ -1556,6 +1560,7 @@ export async function searchMessagesForUser(
         conversationId: messages.conversationId,
         senderId: messages.senderId,
         senderName: users.displayName,
+        senderVerified: users.verified,
         body: messages.body,
         createdAt: messages.createdAt,
         convType: conversations.type,
@@ -1603,6 +1608,7 @@ export async function searchMessagesForUser(
       conversationTitle: titleByConv.get(r.conversationId) ?? 'Chat',
       senderId: r.senderId,
       senderName: r.senderName,
+      senderVerified: Boolean(r.senderVerified),
       body: r.body,
       createdAt: toIso(r.createdAt),
     }));

@@ -108,7 +108,26 @@ function normalizeIceServerEntry(raw: unknown): IceServerConfigDTO | null {
   return null;
 }
 
-let cachedEdgeIce: { servers: IceServerConfigDTO[]; expiresAt: number } | null = null;
+let cachedEdgeIce: {
+  key: string;
+  servers: IceServerConfigDTO[];
+  expiresAt: number;
+} | null = null;
+
+function computeCredentialCacheKey(env: Record<string, string | undefined>): string {
+  const parts = [
+    env['CLOUDFLARE_TURN_KEY_ID']?.trim() ?? '',
+    env['CLOUDFLARE_TURN_API_TOKEN']?.trim() ?? '',
+    env['METERED_DOMAIN']?.trim() ?? '',
+    env['METERED_API_KEY']?.trim() ?? '',
+    env['TURN_URLS']?.trim() ?? '',
+    env['TURN_URL']?.trim() ?? '',
+    env['TURN_USERNAME']?.trim() ?? '',
+    env['TURN_SECRET']?.trim() ?? '',
+    env['TURN_CREDENTIAL']?.trim() ?? '',
+  ].join('|');
+  return crypto.createHash('sha256').update(parts).digest('hex');
+}
 
 export function resetIceServerCache(): void {
   cachedEdgeIce = null;
@@ -124,12 +143,14 @@ export function resetIceServerCache(): void {
 export async function resolveIceServersConfig(opts?: {
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  forceRefresh?: boolean;
 }): Promise<IceServerConfigDTO[]> {
   const env = opts?.env ?? process.env;
   const fetchFn = opts?.fetchImpl ?? fetch;
   const now = Date.now();
+  const cacheKey = computeCredentialCacheKey(env);
 
-  if (cachedEdgeIce && now < cachedEdgeIce.expiresAt) {
+  if (!opts?.forceRefresh && cachedEdgeIce && cachedEdgeIce.key === cacheKey && now < cachedEdgeIce.expiresAt) {
     return cachedEdgeIce.servers;
   }
 
@@ -138,6 +159,7 @@ export async function resolveIceServersConfig(opts?: {
   // 1. Cloudflare Calls / Realtime Global Anycast TURN CDN
   const cfKeyId = env['CLOUDFLARE_TURN_KEY_ID']?.trim();
   const cfApiToken = env['CLOUDFLARE_TURN_API_TOKEN']?.trim();
+  const hasPrimaryEdgeTurn = Boolean(cfKeyId && cfApiToken);
   if (cfKeyId && cfApiToken) {
     try {
       const ttl = 21_600; // 6 hours
@@ -163,7 +185,7 @@ export async function resolveIceServersConfig(opts?: {
           .filter((item): item is IceServerConfigDTO => item !== null);
         if (normalized.length > 0) {
           const merged = [GLOBAL_ANYCAST_STUN_SERVER, ...normalized];
-          cachedEdgeIce = { servers: merged, expiresAt: now + 10 * 60 * 1000 };
+          cachedEdgeIce = { key: cacheKey, servers: merged, expiresAt: now + 10 * 60 * 1000 };
           return merged;
         }
       }
@@ -175,6 +197,7 @@ export async function resolveIceServersConfig(opts?: {
   // 2. Metered Global TURN CDN (strict hostname validation to prevent SSRF)
   const meteredDomain = env['METERED_DOMAIN']?.trim();
   const meteredApiKey = env['METERED_API_KEY']?.trim();
+  const hasMeteredTurn = Boolean(meteredDomain && meteredApiKey && METERED_DOMAIN_RE.test(meteredDomain));
   if (meteredDomain && meteredApiKey && METERED_DOMAIN_RE.test(meteredDomain)) {
     try {
       const url = `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`;
@@ -187,7 +210,7 @@ export async function resolveIceServersConfig(opts?: {
             .filter((item): item is IceServerConfigDTO => item !== null);
           if (normalized.length > 0) {
             const merged = [GLOBAL_ANYCAST_STUN_SERVER, ...normalized];
-            cachedEdgeIce = { servers: merged, expiresAt: now + 10 * 60 * 1000 };
+            cachedEdgeIce = { key: cacheKey, servers: merged, expiresAt: now + 10 * 60 * 1000 };
             return merged;
           }
         }
@@ -199,12 +222,15 @@ export async function resolveIceServersConfig(opts?: {
 
   // 3. Self-hosted TURN if configured
   if (hasCustomTurn) {
-    cachedEdgeIce = { servers: base, expiresAt: now + 5 * 60 * 1000 };
+    // Use short TTL if primary cloud TURN is configured but transiently unavailable
+    const ttlMs = hasPrimaryEdgeTurn || hasMeteredTurn ? 25_000 : 5 * 60 * 1000;
+    cachedEdgeIce = { key: cacheKey, servers: base, expiresAt: now + ttlMs };
     return base;
   }
 
   // 4. Default Global Anycast STUN + public fallback TURN
   const fallback = [...base, ...getFallbackPublicTurnServers()];
-  cachedEdgeIce = { servers: fallback, expiresAt: now + 5 * 60 * 1000 };
+  const fallbackTtlMs = hasPrimaryEdgeTurn || hasMeteredTurn ? 25_000 : 5 * 60 * 1000;
+  cachedEdgeIce = { key: cacheKey, servers: fallback, expiresAt: now + fallbackTtlMs };
   return fallback;
 }

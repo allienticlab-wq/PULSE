@@ -41,6 +41,7 @@ import { DISAPPEARING_TTL_OPTIONS } from '../lib/e2ee.ts';
 import type { TranscriptExportFormat } from '../lib/transcriptExport.ts';
 import { resolveThreadWallpaper } from '../lib/wallpapers.ts';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 interface ContactDrawerProps {
   conversation: ConversationSummaryDTO;
@@ -306,6 +307,9 @@ export function ContactDrawer({
                 <h4 className="font-display font-semibold text-lg text-[#0F172A] dark:text-[#F8FAFC]">
                   {conversation.title}
                 </h4>
+                {conversation.type === 'dm' && conversation.otherUser?.verified && (
+                  <VerifiedBadge size="md" />
+                )}
                 {canAdmin && (
                   <button
                     type="button"
@@ -654,7 +658,10 @@ export function ContactDrawer({
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <Avatar name={u.displayName} src={u.avatarUrl} size="xs" />
-                          <span className="text-xs font-medium truncate">{u.displayName}</span>
+                          <span className="text-xs font-medium truncate inline-flex items-center gap-1">
+                            <span className="truncate">{u.displayName}</span>
+                            {u.verified && <VerifiedBadge size="xs" />}
+                          </span>
                         </div>
                         <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
                           + Add
@@ -684,8 +691,11 @@ export function ContactDrawer({
                         online={member.online}
                       />
                       <div className="min-w-0">
-                        <p className="text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                          {member.displayName} {isSelf ? '(You)' : ''}
+                        <p className="text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate flex items-center gap-1">
+                          <span className="truncate">
+                            {member.displayName} {isSelf ? '(You)' : ''}
+                          </span>
+                          {member.verified && <VerifiedBadge size="xs" />}
                         </p>
                         <p className="text-[11px] text-slate-400 truncate">
                           {member.role !== 'member' ? (

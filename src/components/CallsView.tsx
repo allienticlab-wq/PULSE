@@ -15,6 +15,7 @@ import type { CallKind, CallSessionDTO, ConversationSummaryDTO } from '../shared
 import { formatConversationDate } from '../lib/offlineQueue.ts';
 import { formatCallTimer } from '../lib/webrtc.ts';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 type CallsFilter = 'all' | 'missed' | 'video' | 'group';
 
@@ -157,8 +158,9 @@ export function CallsView({
                           isGroup={call.isGroup}
                         />
                         <div className="min-w-0">
-                          <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                            {call.conversationTitle}
+                          <p className="font-display font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC] truncate flex items-center gap-1">
+                            <span className="truncate">{call.conversationTitle}</span>
+                            {!call.isGroup && call.conversationVerified && <VerifiedBadge size="xs" />}
                           </p>
                           <p className="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums">
                             {call.kind === 'video' ? 'Video call' : 'Voice call'} · {joinedCount}{' '}
@@ -258,7 +260,7 @@ export function CallsView({
                           isGroup={call.isGroup}
                         />
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
                             <span
                               className={`font-display font-semibold text-sm truncate ${
                                 isMissed && call.direction === 'incoming'
@@ -268,6 +270,9 @@ export function CallsView({
                             >
                               {call.conversationTitle}
                             </span>
+                            {!call.isGroup && call.conversationVerified && (
+                              <VerifiedBadge size="xs" />
+                            )}
                             {call.isGroup && (
                               <Users className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                             )}
@@ -366,7 +371,12 @@ export function CallsView({
                         isGroup={conv.type === 'group'}
                       />
                       <div className="min-w-0">
-                        <p className="text-sm font-medium truncate">{conv.title}</p>
+                        <p className="text-sm font-medium truncate flex items-center gap-1">
+                          <span className="truncate">{conv.title}</span>
+                          {conv.type === 'dm' && conv.otherUser?.verified && (
+                            <VerifiedBadge size="xs" />
+                          )}
+                        </p>
                         <p className="text-xs text-slate-400 truncate">
                           {conv.type === 'group'
                             ? `Group · ${conv.memberCount} members`

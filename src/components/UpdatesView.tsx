@@ -33,6 +33,7 @@ import {
   StatusViewerModal,
   useAuthenticatedMediaUrl,
 } from './StatusOverlays.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 const CHANNEL_CATEGORIES: ChannelCategory[] = [
   'General',
@@ -629,8 +630,9 @@ export function UpdatesView({
                     <Plus className="w-3 h-3" />
                   </button>
                 </div>
-                <span className="text-[11px] font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate w-full text-center">
-                  {t(locale, 'updates.myStatus')}
+                <span className="text-[11px] font-medium text-[#0F172A] dark:text-[#F8FAFC] w-full flex items-center justify-center gap-0.5">
+                  <span className="truncate">{t(locale, 'updates.myStatus')}</span>
+                  {currentUser.verified && <VerifiedBadge size="xs" />}
                 </span>
                 {myStories.length > 0 && (
                   <span className="text-[10px] font-mono tabular-nums text-slate-400 -mt-1">
@@ -656,8 +658,9 @@ export function UpdatesView({
                   >
                     <Avatar name={group.displayName} src={group.avatarUrl} size="md" />
                   </div>
-                  <span className="text-[11px] font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate w-full text-center">
-                    {group.displayName.split(' ')[0]}
+                  <span className="text-[11px] font-medium text-[#0F172A] dark:text-[#F8FAFC] w-full flex items-center justify-center gap-0.5">
+                    <span className="truncate">{group.displayName.split(' ')[0]}</span>
+                    {group.verified && <VerifiedBadge size="xs" />}
                   </span>
                   <span className="text-[10px] font-mono tabular-nums text-slate-400 -mt-1">
                     {formatStoryExpiry(group.stories[group.stories.length - 1].expiresAt)}

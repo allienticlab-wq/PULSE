@@ -525,7 +525,7 @@ export class PulseWebRTCManager {
   private readonly callId: number;
   private readonly currentUserId: number;
   private readonly socket: Socket;
-  private readonly iceServers: RTCIceServer[];
+  private iceServers: RTCIceServer[];
   private readonly callbacks: WebRTCManagerCallbacks;
 
   private peers = new Map<number, InternalPeerEntry>();
@@ -620,6 +620,10 @@ export class PulseWebRTCManager {
           const errName = firstErr instanceof Error ? firstErr.name : '';
           if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
             throw firstErr;
+          }
+          if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+            // Brief pause in case a previous stream/tab just released the hardware device
+            await new Promise((r) => window.setTimeout(r, 280));
           }
           // Retry with unconstrained defaults for older USB webcams or strict mobile drivers
           stream = await navigator.mediaDevices.getUserMedia({
@@ -1638,7 +1642,27 @@ export class PulseWebRTCManager {
     }, delayMs);
   }
 
-  triggerIceRestartAll() {
+  updateIceServers(iceServers: IceServerConfigDTO[]) {
+    if (this.destroyed || !Array.isArray(iceServers) || iceServers.length === 0) return;
+    this.iceServers = iceServers as RTCIceServer[];
+    for (const entry of this.peers.values()) {
+      try {
+        entry.pc.setConfiguration({
+          iceServers: this.iceServers,
+          iceCandidatePoolSize: 8,
+          bundlePolicy: 'max-bundle',
+          rtcpMuxPolicy: 'require',
+        });
+      } catch {
+        // Older browsers may reject live setConfiguration; triggerIceRestartAll handles renegotiation
+      }
+    }
+  }
+
+  triggerIceRestartAll(freshIceServers?: IceServerConfigDTO[]) {
+    if (freshIceServers && freshIceServers.length > 0) {
+      this.updateIceServers(freshIceServers);
+    }
     this.emitJoinRoom();
     for (const entry of this.peers.values()) {
       entry.iceRestartAttempts = 0;
@@ -1692,44 +1716,50 @@ export class PulseWebRTCManager {
   }
 
   private async replaceAudioTrackOnAllPeers(track: MediaStreamTrack | null) {
+    const tasks: Promise<void>[] = [];
     for (const entry of this.peers.values()) {
-      const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
-      let needsRenegotiation = false;
-      if (!entry.audioSender) {
-        needsRenegotiation = await this.bindLocalTracksToTransceivers(entry);
-      } else {
-        const transceiver = entry.pc
-          .getTransceivers()
-          .find((t) => t.sender === entry.audioSender);
-        if (transceiver && track) {
-          try {
-            if (transceiver.direction !== 'sendrecv') transceiver.direction = 'sendrecv';
-          } catch {
-            // Ignore immutable direction
+      tasks.push(
+        this.enqueuePeerOp(entry, async () => {
+          const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
+          let needsRenegotiation = false;
+          if (!entry.audioSender) {
+            needsRenegotiation = await this.bindLocalTracksToTransceivers(entry);
+          } else {
+            const transceiver = entry.pc
+              .getTransceivers()
+              .find((t) => t.sender === entry.audioSender);
+            if (transceiver && track) {
+              try {
+                if (transceiver.direction !== 'sendrecv') transceiver.direction = 'sendrecv';
+              } catch {
+                // Ignore immutable direction
+              }
+              if (
+                transceiver.currentDirection !== null &&
+                transceiver.currentDirection !== 'sendrecv' &&
+                transceiver.currentDirection !== 'sendonly'
+              ) {
+                needsRenegotiation = true;
+              }
+            }
           }
-          if (
-            transceiver.currentDirection !== null &&
-            transceiver.currentDirection !== 'sendrecv' &&
-            transceiver.currentDirection !== 'sendonly'
-          ) {
-            needsRenegotiation = true;
+          if (entry.audioSender) {
+            await entry.audioSender.replaceTrack(track).catch(() => {});
+            if (
+              track &&
+              (entry.pc.iceConnectionState === 'connected' ||
+                entry.pc.iceConnectionState === 'completed')
+            ) {
+              void this.configureSenderParameters(entry.audioSender, 'audio', profile);
+            }
           }
-        }
-      }
-      if (entry.audioSender) {
-        await entry.audioSender.replaceTrack(track).catch(() => {});
-        if (
-          track &&
-          (entry.pc.iceConnectionState === 'connected' ||
-            entry.pc.iceConnectionState === 'completed')
-        ) {
-          void this.configureSenderParameters(entry.audioSender, 'audio', profile);
-        }
-      }
-      if (needsRenegotiation) {
-        await this.createAndSendOffer(entry, false);
-      }
+          if (needsRenegotiation) {
+            await this.createAndSendOfferUnlocked(entry, false);
+          }
+        }),
+      );
     }
+    await Promise.all(tasks);
   }
 
   async toggleVideo(enable: boolean): Promise<boolean> {
@@ -1866,81 +1896,87 @@ export class PulseWebRTCManager {
   }
 
   private async replaceOrAddVideoTrack(track: MediaStreamTrack | null) {
+    const tasks: Promise<void>[] = [];
     for (const entry of this.peers.values()) {
-      const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
-      let existingTransceiver = entry.videoSender
-        ? entry.pc.getTransceivers().find((t) => t.sender === entry.videoSender)
-        : undefined;
+      tasks.push(
+        this.enqueuePeerOp(entry, async () => {
+          const profile = ADAPTIVE_PROFILES[entry.bitrateTier];
+          let existingTransceiver = entry.videoSender
+            ? entry.pc.getTransceivers().find((t) => t.sender === entry.videoSender)
+            : undefined;
 
-      if (!existingTransceiver) {
-        existingTransceiver = entry.pc
-          .getTransceivers()
-          .find(
-            (t) =>
-              t.currentDirection !== 'stopped' &&
-              (t.receiver.track?.kind === 'video' || t.sender.track?.kind === 'video'),
-          );
-        if (existingTransceiver) {
-          entry.videoSender = existingTransceiver.sender;
-        }
-      }
-
-      if (entry.videoSender) {
-        let needsRenegotiation = false;
-        const hadNoTrack = entry.videoSender.track === null;
-        if (existingTransceiver && track) {
-          try {
-            if (existingTransceiver.direction !== 'sendrecv') {
-              existingTransceiver.direction = 'sendrecv';
-            }
-          } catch {
-            // Ignore immutable direction
-          }
-          if (
-            existingTransceiver.currentDirection !== null &&
-            existingTransceiver.currentDirection !== 'sendrecv' &&
-            existingTransceiver.currentDirection !== 'sendonly'
-          ) {
-            needsRenegotiation = true;
-          }
-        }
-        await entry.videoSender.replaceTrack(track).catch(() => {});
-        if (track) {
-          const outbound = this.getActiveOutboundStream();
-          if (outbound && typeof entry.videoSender.setStreams === 'function') {
-            try {
-              entry.videoSender.setStreams(outbound);
-            } catch {
-              // Ignore unsupported setStreams
+          if (!existingTransceiver) {
+            existingTransceiver = entry.pc
+              .getTransceivers()
+              .find(
+                (t) =>
+                  t.currentDirection !== 'stopped' &&
+                  (t.receiver.track?.kind === 'video' || t.sender.track?.kind === 'video'),
+              );
+            if (existingTransceiver) {
+              entry.videoSender = existingTransceiver.sender;
             }
           }
-          // When upgrading from voice-only (null track -> live video track), renegotiate
-          // so browsers that omitted video SSRC on an empty transceiver immediately transmit video.
-          if (hadNoTrack && entry.pc.remoteDescription) {
-            needsRenegotiation = true;
+
+          if (entry.videoSender) {
+            let needsRenegotiation = false;
+            const hadNoTrack = entry.videoSender.track === null;
+            if (existingTransceiver && track) {
+              try {
+                if (existingTransceiver.direction !== 'sendrecv') {
+                  existingTransceiver.direction = 'sendrecv';
+                }
+              } catch {
+                // Ignore immutable direction
+              }
+              if (
+                existingTransceiver.currentDirection !== null &&
+                existingTransceiver.currentDirection !== 'sendrecv' &&
+                existingTransceiver.currentDirection !== 'sendonly'
+              ) {
+                needsRenegotiation = true;
+              }
+            }
+            await entry.videoSender.replaceTrack(track).catch(() => {});
+            if (track) {
+              const outbound = this.getActiveOutboundStream();
+              if (outbound && typeof entry.videoSender.setStreams === 'function') {
+                try {
+                  entry.videoSender.setStreams(outbound);
+                } catch {
+                  // Ignore unsupported setStreams
+                }
+              }
+              // When upgrading from voice-only (null track -> live video track), renegotiate
+              // so browsers that omitted video SSRC on an empty transceiver immediately transmit video.
+              if (hadNoTrack && entry.pc.remoteDescription) {
+                needsRenegotiation = true;
+              }
+            }
+            if (
+              track &&
+              (entry.pc.iceConnectionState === 'connected' ||
+                entry.pc.iceConnectionState === 'completed')
+            ) {
+              void this.configureSenderParameters(entry.videoSender, 'video', profile);
+            }
+            if (needsRenegotiation) {
+              await this.createAndSendOfferUnlocked(entry, false);
+            }
+          } else if (track) {
+            const outbound = this.getActiveOutboundStream() ?? new MediaStream([track]);
+            const added = entry.pc.addTransceiver(track, {
+              direction: 'sendrecv',
+              streams: [outbound],
+            });
+            entry.videoSender = added.sender;
+            this.applyCodecPreferences(entry.pc);
+            await this.createAndSendOfferUnlocked(entry, false);
           }
-        }
-        if (
-          track &&
-          (entry.pc.iceConnectionState === 'connected' ||
-            entry.pc.iceConnectionState === 'completed')
-        ) {
-          void this.configureSenderParameters(entry.videoSender, 'video', profile);
-        }
-        if (needsRenegotiation) {
-          await this.createAndSendOffer(entry, false);
-        }
-      } else if (track) {
-        const outbound = this.getActiveOutboundStream() ?? new MediaStream([track]);
-        const added = entry.pc.addTransceiver(track, {
-          direction: 'sendrecv',
-          streams: [outbound],
-        });
-        entry.videoSender = added.sender;
-        this.applyCodecPreferences(entry.pc);
-        await this.createAndSendOffer(entry, false);
-      }
+        }),
+      );
     }
+    await Promise.all(tasks);
   }
 
   private async pollNetworkStatsAndAdapt() {
@@ -2131,7 +2167,7 @@ export class PulseWebRTCManager {
     );
   }
 
-  destroy() {
+  destroy(opts?: { silentRoomLeave?: boolean }) {
     if (this.destroyed) return;
     this.destroyed = true;
     if (this.statsTimer) {
@@ -2139,7 +2175,10 @@ export class PulseWebRTCManager {
       this.statsTimer = null;
     }
     this.unbindSocketListeners();
-    this.socket.emit('call:leave_room', { callId: this.callId });
+    this.socket.emit('call:leave_room', {
+      callId: this.callId,
+      silent: Boolean(opts?.silentRoomLeave),
+    });
     for (const entry of this.peers.values()) {
       if (entry.disconnectGraceTimer) window.clearTimeout(entry.disconnectGraceTimer);
       if (entry.restartTimer) window.clearTimeout(entry.restartTimer);

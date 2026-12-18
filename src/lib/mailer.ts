@@ -150,7 +150,7 @@ export async function sendOtpEmail(input: {
 
   const transporter = buildTransporter(input.smtp);
   const safeAppName = escapeHtml(input.appName || 'Pulse');
-  const safeDomain = escapeHtml(input.appDomain || 'pulse.xperiserv.in');
+  const safeDomain = escapeHtml(input.appDomain || 'pulse.allienticlab.in');
   const spacedCode = `${input.code.slice(0, 3)} ${input.code.slice(3)}`;
 
   const html = `

@@ -27,6 +27,7 @@ import {
 import { formatConversationDate } from '../lib/offlineQueue.ts';
 import { formatStoryExpiry } from '../lib/i18n.ts';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 export const STATUS_BG_PRESETS: Array<{
   key: StatusBackgroundKey;
@@ -569,8 +570,11 @@ export function StatusViewerModal({
             <div className="flex items-center gap-2.5 min-w-0">
               <Avatar name={group.displayName} src={group.avatarUrl} size="sm" />
               <div className="min-w-0">
-                <p className="text-sm font-medium text-white truncate">
-                  {group.isOwn ? 'My status' : group.displayName}
+                <p className="text-sm font-medium text-white truncate flex items-center gap-1">
+                  <span className="truncate">{group.isOwn ? 'My status' : group.displayName}</span>
+                  {(group.isOwn ? currentStory.authorVerified : group.verified) && (
+                    <VerifiedBadge size="xs" />
+                  )}
                 </p>
                 <p className="text-[11px] text-white/75 flex items-center gap-1.5 tabular-nums">
                   <span>{formatConversationDate(currentStory.createdAt)}</span>
@@ -752,8 +756,9 @@ export function StatusViewerModal({
                     <div className="flex items-center gap-2.5 min-w-0">
                       <Avatar name={v.displayName} src={v.avatarUrl} size="sm" />
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                          {v.displayName}
+                        <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] truncate flex items-center gap-1">
+                          <span className="truncate">{v.displayName}</span>
+                          {v.verified && <VerifiedBadge size="xs" />}
                         </p>
                         {v.username && (
                           <p className="text-xs font-mono text-slate-400 truncate">

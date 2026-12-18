@@ -59,7 +59,7 @@ export class CloudflareRealtimeCallManager {
   private readonly callId: number;
   private readonly currentUserId: number;
   private readonly socket: Socket;
-  private readonly iceServers: RTCIceServer[];
+  private iceServers: RTCIceServer[];
   private readonly callbacks: CloudflareRealtimeCallbacks;
 
   private pc: RTCPeerConnection | null = null;
@@ -74,6 +74,7 @@ export class CloudflareRealtimeCallManager {
   private peers = new Map<number, RemotePeerEntry>();
   private midToPeer = new Map<string, { userId: number; kind: 'audio' | 'video'; trackName: string }>();
   private subscribedKeys = new Set<string>();
+  private pendingAnnouncements: Array<RemoteSfuPeerAnnouncement & { callId: number }> = [];
   private opQueue: Promise<void> = Promise.resolve();
 
   private muted = false;
@@ -81,6 +82,9 @@ export class CloudflareRealtimeCallManager {
   private screenSharing = false;
   private destroyed = false;
   private statsTimer: number | null = null;
+  private disconnectGraceTimer: number | null = null;
+  private recoveringSession = false;
+  private sfuRecoveryAttempts = 0;
   private trackNonce = 0;
 
   constructor(opts: {
@@ -128,22 +132,71 @@ export class CloudflareRealtimeCallManager {
     return data as T;
   }
 
-  private async waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 800): Promise<void> {
+  private hasTurnServer(): boolean {
+    return this.iceServers.some((srv) => {
+      const urls = Array.isArray(srv.urls) ? srv.urls : [srv.urls];
+      return urls.some((u) => /^turns?:/i.test(u));
+    });
+  }
+
+  /**
+   * Smart ICE gathering for single-SDP Cloudflare Realtime SFU exchanges:
+   * resolves immediately on 'complete', or once a TURN 'relay' candidate (when TURN
+   * is configured) or STUN 'srflx' candidate has settled (+220ms for sibling candidates),
+   * bounded by maxTimeoutMs so NAT/TURN calls never send host-only SDPs.
+   */
+  private async waitForIceGathering(pc: RTCPeerConnection, maxTimeoutMs = 2500): Promise<void> {
     if (pc.iceGatheringState === 'complete') return;
+    const expectRelay = this.hasTurnServer();
+
     await new Promise<void>((resolve) => {
       let done = false;
+      let settleTimer: number | null = null;
+      let seenSrflx = false;
+
       const finish = () => {
         if (done) return;
         done = true;
-        window.clearTimeout(timer);
+        window.clearTimeout(maxTimer);
+        if (settleTimer !== null) window.clearTimeout(settleTimer);
         pc.removeEventListener('icegatheringstatechange', onState);
+        pc.removeEventListener('icecandidate', onCandidate);
         resolve();
       };
+
+      const scheduleSettle = (ms: number) => {
+        if (settleTimer !== null) window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(finish, ms);
+      };
+
       const onState = () => {
         if (pc.iceGatheringState === 'complete') finish();
       };
-      const timer = window.setTimeout(finish, timeoutMs);
+
+      const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+        const candStr = event.candidate?.candidate;
+        if (!candStr) {
+          finish();
+          return;
+        }
+        if (candStr.includes(' typ relay')) {
+          scheduleSettle(220);
+        } else if (candStr.includes(' typ srflx')) {
+          seenSrflx = true;
+          if (!expectRelay) {
+            scheduleSettle(220);
+          } else if (settleTimer === null) {
+            // Give relay candidates up to 900ms after srflx appears
+            scheduleSettle(900);
+          }
+        } else if (candStr.includes(' typ host') && !expectRelay && !seenSrflx && settleTimer === null) {
+          scheduleSettle(800);
+        }
+      };
+
+      const maxTimer = window.setTimeout(finish, maxTimeoutMs);
       pc.addEventListener('icegatheringstatechange', onState);
+      pc.addEventListener('icecandidate', onCandidate);
     });
   }
 
@@ -209,6 +262,9 @@ export class CloudflareRealtimeCallManager {
           if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
             throw firstErr;
           }
+          if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+            await new Promise((r) => window.setTimeout(r, 280));
+          }
           stream = await navigator.mediaDevices.getUserMedia({
             audio: true,
             video: initialVideo,
@@ -247,6 +303,7 @@ export class CloudflareRealtimeCallManager {
 
     try {
       await this.initSfuConnection();
+      this.flushPendingAnnouncements();
       this.emitJoinAndPublish();
       this.statsTimer = window.setInterval(() => {
         void this.pollStats();
@@ -259,18 +316,47 @@ export class CloudflareRealtimeCallManager {
     return { audioReady, videoReady };
   }
 
+  private clearDisconnectGraceTimer() {
+    if (this.disconnectGraceTimer !== null) {
+      window.clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+  }
+
   private async initSfuConnection(): Promise<void> {
     if (this.destroyed) return;
 
+    this.clearDisconnectGraceTimer();
+    const prevPc = this.pc;
+    if (prevPc) {
+      prevPc.oniceconnectionstatechange = null;
+      prevPc.onconnectionstatechange = null;
+      prevPc.ontrack = null;
+      prevPc.close();
+    }
+
+    this.pc = null;
+    this.sessionId = null;
+    this.audioTransceiver = null;
+    this.videoTransceiver = null;
+    this.publishedTracks = [];
+    this.midToPeer.clear();
+    this.subscribedKeys.clear();
+    for (const entry of this.peers.values()) {
+      entry.subscribedMids.clear();
+      entry.state.reconnecting = false;
+    }
+
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
-      iceCandidatePoolSize: 6,
+      iceCandidatePoolSize: 8,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
     this.pc = pc;
 
     pc.ontrack = (event) => {
+      if (this.pc !== pc) return;
       const mid = event.transceiver?.mid;
       if (!mid) return;
       const mapping = this.midToPeer.get(mid);
@@ -279,27 +365,69 @@ export class CloudflareRealtimeCallManager {
     };
 
     pc.oniceconnectionstatechange = () => {
+      if (this.pc !== pc || this.destroyed) return;
       const state = pc.iceConnectionState;
-      for (const entry of this.peers.values()) {
-        entry.state.iceConnectionState = state;
-        entry.state.reconnecting = state === 'disconnected' || state === 'failed';
-        if (state === 'connected' || state === 'completed') {
+      if (state === 'connected' || state === 'completed') {
+        this.clearDisconnectGraceTimer();
+        this.sfuRecoveryAttempts = 0;
+        for (const entry of this.peers.values()) {
+          entry.state.iceConnectionState = state;
           entry.state.connectionState = 'connected';
+          entry.state.reconnecting = false;
         }
-      }
-      if (state === 'disconnected' || state === 'failed') {
-        this.callbacks.onNetworkQualityChanged('reconnecting', null);
-      } else if (state === 'connected' || state === 'completed') {
         this.callbacks.onNetworkQualityChanged('good', null);
+        this.emitPeers();
+      } else if (state === 'disconnected') {
+        for (const entry of this.peers.values()) {
+          entry.state.iceConnectionState = state;
+        }
+        if (this.disconnectGraceTimer === null) {
+          this.disconnectGraceTimer = window.setTimeout(() => {
+            this.disconnectGraceTimer = null;
+            if (
+              !this.destroyed &&
+              this.pc === pc &&
+              (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')
+            ) {
+              for (const entry of this.peers.values()) {
+                entry.state.reconnecting = true;
+              }
+              this.callbacks.onNetworkQualityChanged('reconnecting', null);
+              this.emitPeers();
+              void this.recoverSfuSession();
+            }
+          }, 2500);
+        }
+        this.emitPeers();
+      } else if (state === 'failed') {
+        this.clearDisconnectGraceTimer();
+        for (const entry of this.peers.values()) {
+          entry.state.iceConnectionState = state;
+          entry.state.reconnecting = true;
+        }
+        this.callbacks.onNetworkQualityChanged('reconnecting', null);
+        this.emitPeers();
+        void this.recoverSfuSession();
+      } else {
+        for (const entry of this.peers.values()) {
+          entry.state.iceConnectionState = state;
+        }
+        this.emitPeers();
       }
-      this.emitPeers();
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.pc !== pc || this.destroyed) return;
       const state = pc.connectionState;
       for (const entry of this.peers.values()) {
         entry.state.connectionState = state;
-        entry.state.reconnecting = state === 'disconnected' || state === 'failed';
+        if (state === 'connected') {
+          entry.state.reconnecting = false;
+        }
+      }
+      if (state === 'failed') {
+        this.callbacks.onNetworkQualityChanged('reconnecting', null);
+        void this.recoverSfuSession();
       }
       this.emitPeers();
     };
@@ -309,12 +437,16 @@ export class CloudflareRealtimeCallManager {
       `/api/calls/${this.callId}/cf-realtime/sessions`,
       'POST',
     );
-    if (this.destroyed) return;
+    if (this.destroyed || this.pc !== pc) return;
     this.sessionId = sessionResp.sessionId;
 
-    // 2. Publish any acquired local tracks right away
+    // 2. Publish any active local tracks right away
     const audioTrack = this.localStream?.getAudioTracks().find((t) => t.readyState !== 'ended') ?? null;
-    const videoTrack = this.localStream?.getVideoTracks().find((t) => t.readyState !== 'ended') ?? null;
+    const videoTrack = this.screenSharing
+      ? (this.screenStream?.getVideoTracks().find((t) => t.readyState !== 'ended') ?? null)
+      : this.videoEnabled
+        ? (this.localStream?.getVideoTracks().find((t) => t.readyState !== 'ended') ?? null)
+        : null;
     if (audioTrack || videoTrack) {
       await this.publishLocalTracks(audioTrack, videoTrack);
     }
@@ -377,7 +509,7 @@ export class CloudflareRealtimeCallManager {
         await pc.setLocalDescription(rawOffer);
       }
 
-      await this.waitForIceGathering(pc, 750);
+      await this.waitForIceGathering(pc, 2500);
       if (!pc.localDescription?.sdp) return;
 
       const payloadTracks = tracksToPublish
@@ -392,6 +524,7 @@ export class CloudflareRealtimeCallManager {
 
       const resp = await this.apiRequest<{
         sessionDescription?: { type: 'answer' | 'offer'; sdp: string };
+        tracks?: Array<{ mid?: string; trackName?: string; errorCode?: string }>;
       }>(`/api/calls/${this.callId}/cf-realtime/sessions/${encodeURIComponent(sessionId)}/tracks/new`, 'POST', {
         sessionDescription: {
           type: 'offer',
@@ -404,7 +537,14 @@ export class CloudflareRealtimeCallManager {
         await pc.setRemoteDescription(new RTCSessionDescription(resp.sessionDescription));
       }
 
+      const rejectedNames = new Set(
+        (resp.tracks ?? [])
+          .filter((t) => Boolean(t.errorCode) && typeof t.trackName === 'string')
+          .map((t) => t.trackName as string),
+      );
+
       for (const item of tracksToPublish) {
+        if (rejectedNames.has(item.trackName)) continue;
         if (!this.publishedTracks.some((p) => p.trackName === item.trackName)) {
           this.publishedTracks.push({ trackName: item.trackName, kind: item.kind });
         }
@@ -443,7 +583,6 @@ export class CloudflareRealtimeCallManager {
   private bindSocketListeners() {
     this.socket.on('call:sfu_peer_tracks', this.handleRemotePeerTracks);
     this.socket.on('call:sfu_peer_left', this.handleRemotePeerLeft);
-    this.socket.on('call:peer_left', this.handleRemotePeerLeft);
     this.socket.on('call:media_state', this.handleRemoteMediaState);
     this.socket.on('connect', this.handleSocketReconnected);
   }
@@ -451,7 +590,6 @@ export class CloudflareRealtimeCallManager {
   private unbindSocketListeners() {
     this.socket.off('call:sfu_peer_tracks', this.handleRemotePeerTracks);
     this.socket.off('call:sfu_peer_left', this.handleRemotePeerLeft);
-    this.socket.off('call:peer_left', this.handleRemotePeerLeft);
     this.socket.off('call:media_state', this.handleRemoteMediaState);
     this.socket.off('connect', this.handleSocketReconnected);
   }
@@ -540,6 +678,14 @@ export class CloudflareRealtimeCallManager {
     return entry;
   }
 
+  private flushPendingAnnouncements() {
+    if (this.pendingAnnouncements.length === 0 || !this.sessionId) return;
+    const queued = this.pendingAnnouncements.splice(0, this.pendingAnnouncements.length);
+    for (const item of queued) {
+      this.handleRemotePeerTracks(item);
+    }
+  }
+
   private handleRemotePeerTracks = (payload: RemoteSfuPeerAnnouncement & { callId: number }) => {
     if (
       this.destroyed ||
@@ -551,6 +697,13 @@ export class CloudflareRealtimeCallManager {
     }
 
     const entry = this.getOrCreateRemotePeer(payload);
+
+    // If Cloudflare session is still initializing, buffer announcement until sessionId exists
+    if (!this.pc || !this.sessionId) {
+      this.pendingAnnouncements.push(payload);
+      return;
+    }
+
     const pendingTracks = (payload.tracks ?? []).filter(
       (t) => !this.subscribedKeys.has(`${payload.sessionId}:${t.trackName}`),
     );
@@ -570,7 +723,10 @@ export class CloudflareRealtimeCallManager {
       await this.enqueueOp(async () => {
         const pc = this.pc;
         const mySessionId = this.sessionId;
-        if (!pc || !mySessionId || this.destroyed) return;
+        if (!pc || !mySessionId || this.destroyed) {
+          retryTracks = tracks;
+          return;
+        }
 
         const freshTracks = tracks.filter(
           (t) => !this.subscribedKeys.has(`${remoteSessionId}:${t.trackName}`),
@@ -618,7 +774,7 @@ export class CloudflareRealtimeCallManager {
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           if (pc.iceConnectionState === 'new') {
-            await this.waitForIceGathering(pc, 400);
+            await this.waitForIceGathering(pc, 2200);
           }
           if (pc.localDescription?.sdp) {
             await this.apiRequest(
@@ -646,12 +802,12 @@ export class CloudflareRealtimeCallManager {
       retryTracks = tracks;
     }
 
-    if (retryTracks.length > 0 && attempt < 2 && !this.destroyed && this.peers.has(entry.state.userId)) {
+    if (retryTracks.length > 0 && attempt < 3 && !this.destroyed && this.peers.has(entry.state.userId)) {
       window.setTimeout(() => {
         if (!this.destroyed && this.peers.has(entry.state.userId)) {
           void this.subscribeToPeerTracks(entry, remoteSessionId, retryTracks, attempt + 1);
         }
-      }, 1200 * (attempt + 1));
+      }, 900 * (attempt + 1));
     }
   }
 
@@ -802,7 +958,9 @@ export class CloudflareRealtimeCallManager {
               this.localStream.addTrack(audioTrack);
             }
             if (this.audioTransceiver) {
-              await this.audioTransceiver.sender.replaceTrack(audioTrack).catch(() => {});
+              await this.enqueueOp(async () => {
+                await this.audioTransceiver?.sender.replaceTrack(audioTrack).catch(() => {});
+              });
             } else {
               await this.publishLocalTracks(audioTrack, null);
               this.emitPublishedUpdate();
@@ -857,7 +1015,9 @@ export class CloudflareRealtimeCallManager {
         track.enabled = true;
         this.videoEnabled = true;
         if (this.videoTransceiver) {
-          await this.videoTransceiver.sender.replaceTrack(track).catch(() => {});
+          await this.enqueueOp(async () => {
+            await this.videoTransceiver?.sender.replaceTrack(track).catch(() => {});
+          });
         } else {
           await this.publishLocalTracks(null, track);
           this.emitPublishedUpdate();
@@ -869,7 +1029,9 @@ export class CloudflareRealtimeCallManager {
       });
       this.videoEnabled = false;
       if (!this.screenSharing && this.videoTransceiver) {
-        await this.videoTransceiver.sender.replaceTrack(null).catch(() => {});
+        await this.enqueueOp(async () => {
+          await this.videoTransceiver?.sender.replaceTrack(null).catch(() => {});
+        });
       }
     }
 
@@ -915,7 +1077,9 @@ export class CloudflareRealtimeCallManager {
       };
 
       if (this.videoTransceiver) {
-        await this.videoTransceiver.sender.replaceTrack(screenTrack).catch(() => {});
+        await this.enqueueOp(async () => {
+          await this.videoTransceiver?.sender.replaceTrack(screenTrack).catch(() => {});
+        });
       } else {
         await this.publishLocalTracks(null, screenTrack);
         this.emitPublishedUpdate();
@@ -947,7 +1111,9 @@ export class CloudflareRealtimeCallManager {
         : null;
 
     if (this.videoTransceiver) {
-      await this.videoTransceiver.sender.replaceTrack(fallbackTrack).catch(() => {});
+      await this.enqueueOp(async () => {
+        await this.videoTransceiver?.sender.replaceTrack(fallbackTrack).catch(() => {});
+      });
     }
     this.tuneLocalSenders();
     this.callbacks.onScreenShareChanged(false);
@@ -959,9 +1125,38 @@ export class CloudflareRealtimeCallManager {
     });
   }
 
-  triggerIceRestartAll() {
+  private async recoverSfuSession(freshIceServers?: IceServerConfigDTO[]): Promise<void> {
+    if (this.destroyed || this.recoveringSession) return;
+    if (freshIceServers && freshIceServers.length > 0) {
+      this.iceServers = freshIceServers as RTCIceServer[];
+      this.sfuRecoveryAttempts = 0;
+    }
+    if (this.sfuRecoveryAttempts >= 3 && !freshIceServers) {
+      this.callbacks.onSfuFailed?.('Cloudflare Realtime ICE connection failed repeatedly.');
+      return;
+    }
+    this.recoveringSession = true;
+    this.sfuRecoveryAttempts += 1;
+    try {
+      await this.initSfuConnection();
+      this.flushPendingAnnouncements();
+      this.emitJoinAndPublish();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cloudflare Realtime SFU recovery failed';
+      if (this.sfuRecoveryAttempts >= 3) {
+        this.callbacks.onSfuFailed?.(msg);
+      } else {
+        this.callbacks.onNotice('Reconnecting Cloudflare Edge session…');
+      }
+    } finally {
+      this.recoveringSession = false;
+    }
+  }
+
+  triggerIceRestartAll(freshIceServers?: IceServerConfigDTO[]) {
     if (this.destroyed) return;
-    this.emitJoinAndPublish();
+    this.sfuRecoveryAttempts = 0;
+    void this.recoverSfuSession(freshIceServers);
   }
 
   private async pollStats() {
@@ -980,7 +1175,8 @@ export class CloudflareRealtimeCallManager {
         }
       });
       let quality: NetworkQuality = 'good';
-      if (this.pc.iceConnectionState === 'disconnected' || this.pc.iceConnectionState === 'failed') {
+      const anyPeerReconnecting = Array.from(this.peers.values()).some((p) => p.state.reconnecting);
+      if (this.pc.iceConnectionState === 'failed' || anyPeerReconnecting) {
         quality = 'reconnecting';
       } else if (rttMs !== null && rttMs > 280) {
         quality = 'weak';
@@ -1010,6 +1206,7 @@ export class CloudflareRealtimeCallManager {
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.clearDisconnectGraceTimer();
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -1020,6 +1217,7 @@ export class CloudflareRealtimeCallManager {
     this.pc = null;
     this.sessionId = null;
     this.peers.clear();
+    this.pendingAnnouncements = [];
     this.midToPeer.clear();
     this.subscribedKeys.clear();
     this.cleanupMedia();

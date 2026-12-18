@@ -454,6 +454,7 @@ const otpVerifySchema = z.object({
 
 const adminUserPatchSchema = z.object({
   role: z.enum(['admin', 'user']).optional(),
+  verified: z.boolean().optional(),
   isSuspended: z.boolean().optional(),
   suspendedReason: z.string().max(240).optional(),
 });
@@ -753,14 +754,14 @@ export function createPulseServer() {
       ]);
       return {
         appName: appConfig.appName || 'Pulse Messenger',
-        appDomain: appConfig.appDomain || 'pulse.xperiserv.in',
-        supportEmail: smtp.fromEmail || process.env['ADMIN_EMAIL'] || 'info@mailsystem.xperiserv.in',
+        appDomain: appConfig.appDomain || 'pulse.allienticlab.in',
+        supportEmail: smtp.fromEmail || process.env['ADMIN_EMAIL'] || 'support@allienticlab.in',
       };
     } catch {
       return {
         appName: 'Pulse Messenger',
-        appDomain: 'pulse.xperiserv.in',
-        supportEmail: process.env['ADMIN_EMAIL'] || 'info@mailsystem.xperiserv.in',
+        appDomain: 'pulse.allienticlab.in',
+        supportEmail: process.env['ADMIN_EMAIL'] || 'support@allienticlab.in',
       };
     }
   }
@@ -802,7 +803,7 @@ export function createPulseServer() {
     } catch {
       const fallbackConfig = {
         appName: 'Pulse',
-        appDomain: 'pulse.xperiserv.in',
+        appDomain: 'pulse.allienticlab.in',
         registrationOpen: true,
         maintenanceMode: false,
         maintenanceNotice: '',
@@ -819,7 +820,7 @@ export function createPulseServer() {
       };
       res.json({
         appName: 'Pulse',
-        appDomain: 'pulse.xperiserv.in',
+        appDomain: 'pulse.allienticlab.in',
         registrationOpen: true,
         maintenanceMode: false,
         maintenanceNotice: '',
@@ -1927,14 +1928,18 @@ export function createPulseServer() {
     }
   }
 
-  app.get('/api/calls/ice-config', requireAuth, async (_req, res) => {
+  app.get('/api/calls/ice-config', requireAuth, async (req, res) => {
+    const forceRefresh = req.query.refresh === '1';
     const effectiveEnv = await getEffectiveIntegrationsEnv();
-    const iceServers = await resolveIceServersConfig({ env: effectiveEnv });
+    const iceServers = await resolveIceServersConfig({
+      env: effectiveEnv,
+      forceRefresh,
+    });
     const cfConfig = getCloudflareRealtimeConfig(effectiveEnv);
     const cfRealtimePolicy = normalizeCloudflareRealtimePolicy(
       effectiveEnv['CLOUDFLARE_REALTIME_MODE'],
     );
-    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.setHeader('Cache-Control', forceRefresh ? 'no-store' : 'private, max-age=30');
     res.json({
       iceServers,
       cfRealtimeAvailable: Boolean(cfConfig),
@@ -2295,6 +2300,7 @@ export function createPulseServer() {
       }
 
       io.to(`call:${callId}`).emit('call:peer_left', { callId, userId: userRow.id });
+      io.to(`call:${callId}`).emit('call:sfu_peer_left', { callId, userId: userRow.id });
       for (const memberId of result.memberIds) {
         const personalized = await getCallByIdForUser(callId, memberId);
         if (!personalized) continue;
@@ -2949,9 +2955,9 @@ export function createPulseServer() {
     try {
       const q = typeof req.query.q === 'string' ? req.query.q : '';
       const rawFilter = typeof req.query.filter === 'string' ? req.query.filter : 'all';
-      const filter = (['all', 'admins', 'suspended', 'online', 'warned'].includes(rawFilter)
+      const filter = (['all', 'admins', 'verified', 'suspended', 'online', 'warned'].includes(rawFilter)
         ? rawFilter
-        : 'all') as 'all' | 'admins' | 'suspended' | 'online' | 'warned';
+        : 'all') as 'all' | 'admins' | 'verified' | 'suspended' | 'online' | 'warned';
       const usersList = await listAdminUsers(q, filter, getOnlineUserIds());
       res.json({ users: usersList });
     } catch (error: unknown) {
@@ -2974,10 +2980,20 @@ export function createPulseServer() {
       }
       const adminRow = await resolveCurrentUser(req);
       const updated = await adminUpdateUser(adminRow.id, targetUserId, parsed.data);
+      const onlineIds = getOnlineUserIds();
+      const mapped = mapUserRow(updated, onlineIds, true);
       if (parsed.data.isSuspended) {
         io.in(`user:${targetUserId}`).disconnectSockets(true);
+      } else {
+        io.to(`user:${targetUserId}`).emit('profile:updated', mapped);
       }
-      res.json({ user: mapUserRow(updated, getOnlineUserIds(), true) });
+      if (parsed.data.verified !== undefined) {
+        io.emit('user:verified', {
+          userId: targetUserId,
+          verified: Boolean(updated.verified),
+        });
+      }
+      res.json({ user: mapped });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to update user.';
       const status = msg.includes('cannot') ? 400 : msg.includes('not found') ? 404 : 500;
@@ -3656,14 +3672,16 @@ export function createPulseServer() {
       },
     );
 
-    socket.on('call:leave_room', async (payload: { callId?: number }) => {
+    socket.on('call:leave_room', async (payload: { callId?: number; silent?: boolean }) => {
       const callId = Number(payload?.callId);
       if (!Number.isInteger(callId) || callId <= 0) return;
       if (socket.data.activeCall?.callId === callId) {
         socket.data.activeCall = undefined;
       }
       await socket.leave(`call:${callId}`);
-      socket.to(`call:${callId}`).emit('call:peer_left', { callId, userId });
+      if (!payload?.silent) {
+        socket.to(`call:${callId}`).emit('call:peer_left', { callId, userId });
+      }
     });
 
     socket.on(
@@ -4099,6 +4117,10 @@ export function createPulseServer() {
                   callId: item.call.id,
                   userId,
                 });
+                io.to(`call:${item.call.id}`).emit('call:sfu_peer_left', {
+                  callId: item.call.id,
+                  userId,
+                });
                 for (const memberId of item.memberIds) {
                   const personalized = await getCallByIdForUser(item.call.id, memberId);
                   if (personalized) {
@@ -4144,12 +4166,101 @@ async function startServer() {
   const { app, httpServer, io } = createPulseServer();
   const isProd = process.env['NODE_ENV'] === 'production';
 
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env['DISABLE_HMR'] === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: hmrDisabled
+          ? false
+          : {
+              server: httpServer,
+              path: '/vite-hmr',
+            },
+        hmr: hmrDisabled
+          ? false
+          : {
+              server: httpServer,
+              path: '/vite-hmr',
+            },
+      },
       appType: 'spa',
     });
+    viteServer = vite;
+    if (hmrDisabled) {
+      // Vite 8 still injects /@vite/client and connects to port 24678 even with hmr/ws: false.
+      // Serve the style/HMR exports without opening any WebSocket when HMR is disabled.
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(`const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+let lastInsertedStyle;
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    sheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+}
+export function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id="' + CSS.escape(id) + '"]').forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    decline() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
@@ -4206,6 +4317,7 @@ async function startServer() {
     console.log(`Received ${signal}, shutting down Pulse cleanly…`);
     clearInterval(cleanupTimer);
     io.close();
+    viteServer?.close().catch(() => {});
     httpServer.close(async () => {
       try {
         await createPool().end();

@@ -36,6 +36,7 @@ import {
   type RemotePeerState,
 } from '../lib/webrtc.ts';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 function StreamVideo({
   stream,
@@ -230,8 +231,9 @@ export function IncomingCallModal({
             Incoming {call.isGroup ? 'group ' : ''}
             {call.kind} call
           </p>
-          <h3 className="font-display font-semibold text-base truncate">
-            {call.conversationTitle}
+          <h3 className="font-display font-semibold text-base truncate flex items-center gap-1.5">
+            <span className="truncate">{call.conversationTitle}</span>
+            {!call.isGroup && call.conversationVerified && <VerifiedBadge size="sm" />}
           </h3>
           {call.isGroup && (
             <p className="text-xs text-slate-400 truncate">Started by {call.initiatorName}</p>
@@ -310,6 +312,8 @@ export function ActiveCallStudio({
   const cfRealtimeAvailableRef = useRef<boolean>(initialTransport?.cfRealtimeAvailable ?? false);
   const cfRealtimePolicyRef = useRef<CloudflareRealtimePolicy>(initialTransport?.policy ?? 'auto');
   const sfuFailedRef = useRef<boolean>(false);
+  const upgradingTransportRef = useRef<boolean>(false);
+  const lastBootTransportRef = useRef<CallTransportMode>(activeTransport);
 
   // Elapsed timer while connected or waiting
   useEffect(() => {
@@ -335,6 +339,7 @@ export function ActiveCallStudio({
       if (activeTransportRef.current === 'cloudflare-sfu' || sfuFailedRef.current) return;
       initialVideoRef.current = videoEnabledRef.current;
       cfRealtimeAvailableRef.current = true;
+      upgradingTransportRef.current = true;
       setNotice('Switching to Cloudflare Edge for a smoother connection…');
       setActiveTransport('cloudflare-sfu');
     };
@@ -461,12 +466,23 @@ export function ActiveCallStudio({
                     return;
                   }
                   initialVideoRef.current = videoEnabledRef.current;
+                  upgradingTransportRef.current = true;
                   setNotice('Direct connection stalled — switching to Cloudflare Edge…');
                   socket.emit('call:upgrade_sfu', { callId: call.id, reason });
                   setActiveTransport('cloudflare-sfu');
                 },
               },
             });
+
+      if (lastBootTransportRef.current !== activeTransport) {
+        lastBootTransportRef.current = activeTransport;
+        // Brief settle delay so previous media tracks release camera/mic cleanly on Windows/mobile
+        await new Promise((r) => window.setTimeout(r, 150));
+        if (!active) {
+          mgr.destroy();
+          return;
+        }
+      }
 
       managerRef.current = mgr;
       const ready = await mgr.start(initialVideoRef.current);
@@ -480,8 +496,14 @@ export function ActiveCallStudio({
 
     return () => {
       active = false;
-      managerRef.current?.destroy();
+      const mgr = managerRef.current;
       managerRef.current = null;
+      if (mgr instanceof PulseWebRTCManager) {
+        mgr.destroy({ silentRoomLeave: upgradingTransportRef.current });
+      } else {
+        mgr?.destroy();
+      }
+      upgradingTransportRef.current = false;
     };
   }, [call.id, currentUser.id, activeTransport, bootRetryTick]);
 
@@ -497,29 +519,6 @@ export function ActiveCallStudio({
 
   async function handleToggleVideo() {
     const next = !videoEnabled;
-    // In 'auto' mode, turning camera ON during a 1-on-1 voice call upgrades both peers to Cloudflare Realtime SFU
-    if (
-      next &&
-      activeTransportRef.current === 'p2p' &&
-      cfRealtimeAvailableRef.current &&
-      cfRealtimePolicyRef.current === 'auto' &&
-      !sfuFailedRef.current
-    ) {
-      initialVideoRef.current = true;
-      setVideoEnabled(true);
-      setNotice('Upgrading video call to Cloudflare Edge…');
-      ensureSocketConnected(4000)
-        .then((sock) => {
-          sock.emit('call:upgrade_sfu', {
-            callId: call.id,
-            reason: 'Video enabled during voice call',
-          });
-        })
-        .catch(() => {});
-      setActiveTransport('cloudflare-sfu');
-      return;
-    }
-
     const actual = await managerRef.current?.toggleVideo(next);
     if (typeof actual === 'boolean') setVideoEnabled(actual);
   }
@@ -588,6 +587,22 @@ export function ActiveCallStudio({
           ? 'grid-cols-1 sm:grid-cols-2 max-w-5xl'
           : 'grid-cols-2 lg:grid-cols-3 max-w-6xl';
 
+  useEffect(() => {
+    if (anyPeerConnected && networkQuality === 'good' && notice) {
+      const lower = notice.toLowerCase();
+      const isPermissionOrHardwareWarning =
+        lower.includes('permission') ||
+        lower.includes('microphone') ||
+        lower.includes('camera') ||
+        lower.includes('headset') ||
+        lower.includes('read-only') ||
+        lower.includes('unavailable');
+      if (!isPermissionOrHardwareWarning) {
+        setNotice(null);
+      }
+    }
+  }, [anyPeerConnected, networkQuality, notice]);
+
   const anyPeerConnecting = remotePeers.some((p) => !isPeerConnected(p));
   const showReconnectButton =
     networkQuality === 'weak' ||
@@ -596,14 +611,31 @@ export function ActiveCallStudio({
     (anyPeerConnecting && elapsedSec >= 4) ||
     Boolean(notice);
 
-  const handleManualReconnect = () => {
-    setNotice(null);
+  const handleManualReconnect = async () => {
+    setNotice('Refreshing ICE / TURN credentials and reconnecting…');
+    let freshIceServers: IceServerConfigDTO[] | undefined;
+    try {
+      const res = await authFetch('/api/calls/ice-config?refresh=1');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          freshIceServers = data.iceServers;
+          initialIceServersRef.current = data.iceServers;
+        }
+      }
+    } catch {
+      // Proceed with existing ICE servers if refresh fetch failed
+    }
+
     if (!managerRef.current) {
       setBootRetryTick((n) => n + 1);
     } else {
-      managerRef.current.triggerIceRestartAll();
+      managerRef.current.triggerIceRestartAll(freshIceServers);
     }
   };
+
+  const isPeerVerified = (userId: number) =>
+    Boolean(call.participants.find((p) => p.userId === userId)?.verified);
 
   return (
     <>
@@ -644,8 +676,9 @@ export function ActiveCallStudio({
                 isGroup={call.isGroup}
               />
               <div className="min-w-0">
-                <p className="text-xs font-display font-semibold truncate">
-                  {call.conversationTitle}
+                <p className="text-xs font-display font-semibold truncate flex items-center gap-1">
+                  <span className="truncate">{call.conversationTitle}</span>
+                  {!call.isGroup && call.conversationVerified && <VerifiedBadge size="xs" />}
                 </p>
                 <p className="text-[11px] font-mono tabular-nums text-emerald-400">
                   {formatCallTimer(elapsedSec)} · {networkLabel}
@@ -696,8 +729,9 @@ export function ActiveCallStudio({
             isGroup={call.isGroup}
           />
           <div className="min-w-0">
-            <h2 className="font-display font-semibold text-sm sm:text-base truncate">
-              {call.conversationTitle}
+            <h2 className="font-display font-semibold text-sm sm:text-base truncate flex items-center gap-1.5">
+              <span className="truncate">{call.conversationTitle}</span>
+              {!call.isGroup && call.conversationVerified && <VerifiedBadge size="sm" />}
             </h2>
             <div className="flex items-center gap-2 text-xs text-slate-400 font-mono tabular-nums">
               <span>{formatCallTimer(elapsedSec)}</span>
@@ -831,8 +865,9 @@ export function ActiveCallStudio({
                   className="w-44 lg:w-full h-32 rounded-2xl bg-[#111827] border border-slate-800 overflow-hidden relative flex flex-col items-center justify-center shrink-0"
                 >
                   <Avatar name={peer.displayName} src={peer.avatarUrl} size="md" />
-                  <p className="mt-2 text-xs font-medium truncate max-w-[90%]">
-                    {peer.displayName}
+                  <p className="mt-2 text-xs font-medium truncate max-w-[90%] inline-flex items-center gap-1">
+                    <span className="truncate">{peer.displayName}</span>
+                    {isPeerVerified(peer.userId) && <VerifiedBadge size="xs" />}
                   </p>
                 </div>
               ))}
@@ -864,8 +899,9 @@ export function ActiveCallStudio({
                   size="xl"
                   isGroup={call.isGroup}
                 />
-                <h3 className="mt-4 font-display font-semibold text-lg">
-                  {call.conversationTitle}
+                <h3 className="mt-4 font-display font-semibold text-lg inline-flex items-center justify-center gap-1.5">
+                  <span>{call.conversationTitle}</span>
+                  {!call.isGroup && call.conversationVerified && <VerifiedBadge size="sm" />}
                 </h3>
                 <p className="mt-1 text-xs text-slate-400">
                   {call.status === 'active'
@@ -892,7 +928,10 @@ export function ActiveCallStudio({
                 ) : (
                   <div className="flex flex-col items-center justify-center p-6">
                     <Avatar name={peer.displayName} src={peer.avatarUrl} size="xl" />
-                    <p className="mt-3 font-display font-semibold text-base">{peer.displayName}</p>
+                    <p className="mt-3 font-display font-semibold text-base inline-flex items-center gap-1">
+                      <span>{peer.displayName}</span>
+                      {isPeerVerified(peer.userId) && <VerifiedBadge size="xs" />}
+                    </p>
                     <p className="mt-0.5 text-xs text-slate-400">
                       {peer.reconnecting
                         ? 'Reconnecting…'
@@ -904,8 +943,9 @@ export function ActiveCallStudio({
                 )}
 
                 <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
-                  <span className="px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-medium truncate">
-                    {peer.displayName}
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-medium truncate inline-flex items-center gap-1 max-w-[80%]">
+                    <span className="truncate">{peer.displayName}</span>
+                    {isPeerVerified(peer.userId) && <VerifiedBadge size="xs" />}
                   </span>
                   {peer.muted && (
                     <span className="p-1.5 rounded-lg bg-rose-600/85 text-white" title="Muted">
@@ -929,8 +969,9 @@ export function ActiveCallStudio({
               ) : (
                 <div className="flex flex-col items-center justify-center p-6">
                   <Avatar name={currentUser.displayName} src={currentUser.avatarUrl} size="xl" />
-                  <p className="mt-3 font-display font-semibold text-base">
-                    {currentUser.displayName} (You)
+                  <p className="mt-3 font-display font-semibold text-base inline-flex items-center gap-1">
+                    <span>{currentUser.displayName} (You)</span>
+                    {currentUser.verified && <VerifiedBadge size="xs" />}
                   </p>
                   <p className="mt-0.5 text-xs text-slate-400">
                     {muted ? 'Microphone muted' : 'Camera off'}
@@ -939,8 +980,9 @@ export function ActiveCallStudio({
               )}
 
               <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
-                <span className="px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-medium">
-                  You {screenSharing ? '· Sharing screen' : ''}
+                <span className="px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-medium inline-flex items-center gap-1">
+                  <span>You {screenSharing ? '· Sharing screen' : ''}</span>
+                  {currentUser.verified && <VerifiedBadge size="xs" />}
                 </span>
                 {muted && (
                   <span className="p-1.5 rounded-lg bg-rose-600/85 text-white" title="Muted">

@@ -777,7 +777,7 @@ export function AdminIntegrationsPanel({
                 type="url"
                 value={cdnBaseUrl}
                 onChange={(e) => setCdnBaseUrl(e.target.value)}
-                placeholder="https://cdn.pulse.xperiserv.in"
+                placeholder="https://cdn.pulse.allienticlab.in"
                 className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono text-xs text-[#0F172A] dark:text-white"
               />
               <p className="text-[11px] text-slate-500 dark:text-slate-400">

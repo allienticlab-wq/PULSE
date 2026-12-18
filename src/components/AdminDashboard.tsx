@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BadgeCheck,
   Ban,
   BellRing,
   Check,
@@ -56,6 +57,7 @@ import { formatConversationDate } from '../lib/offlineQueue.ts';
 import { triggerCsvDownload } from '../lib/adminExport.ts';
 import { AdminIntegrationsPanel } from './AdminIntegrationsPanel.tsx';
 import { Avatar } from './Avatar.tsx';
+import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 type AdminSection =
   | 'overview'
@@ -152,7 +154,9 @@ export function AdminDashboard({
   const [settings, setSettings] = useState<SystemSettingsDTO | null>(null);
   const [users, setUsers] = useState<AdminUserRowDTO[]>([]);
   const [userSearch, setUserSearch] = useState('');
-  const [userFilter, setUserFilter] = useState<'all' | 'admins' | 'suspended' | 'online' | 'warned'>('all');
+  const [userFilter, setUserFilter] = useState<
+    'all' | 'online' | 'verified' | 'admins' | 'warned' | 'suspended'
+  >('all');
 
   const [reports, setReports] = useState<AdminSafetyReportDTO[]>([]);
   const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'resolved' | 'dismissed'>('open');
@@ -193,7 +197,7 @@ export function AdminDashboard({
 
   // App controls state
   const [appName, setAppName] = useState('Pulse');
-  const [appDomain, setAppDomain] = useState('pulse.xperiserv.in');
+  const [appDomain, setAppDomain] = useState('pulse.allienticlab.in');
   const [registrationOpen, setRegistrationOpen] = useState(true);
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [maintenanceNotice, setMaintenanceNotice] = useState('');
@@ -559,7 +563,7 @@ export function AdminDashboard({
 
   async function handleUserPatch(
     userId: number,
-    patch: { role?: 'admin' | 'user'; isSuspended?: boolean; suspendedReason?: string },
+    patch: { role?: 'admin' | 'user'; isSuspended?: boolean; suspendedReason?: string; verified?: boolean },
   ) {
     setBusyActionKey(`user:${userId}`);
     try {
@@ -833,7 +837,7 @@ export function AdminDashboard({
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {settings?.appDomain || 'pulse.xperiserv.in'} · Web App Governance
+                {settings?.appDomain || 'pulse.allienticlab.in'} · Web App Governance
               </p>
             </div>
           </div>
@@ -911,7 +915,7 @@ export function AdminDashboard({
                     <KpiCard
                       label="Total Users"
                       value={String(stats.totalUsers)}
-                      sub={`${stats.onlineUsers} online · ${stats.suspendedUsers} suspended`}
+                      sub={`${stats.onlineUsers} online · ${stats.verifiedUsers ?? 0} verified · ${stats.suspendedUsers} suspended`}
                       icon={<Users className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />}
                     />
                     <KpiCard
@@ -1261,7 +1265,10 @@ export function AdminDashboard({
                                       <strong className="text-slate-500 dark:text-slate-400 font-medium">
                                         Reported User:
                                       </strong>{' '}
-                                      {r.targetName}{' '}
+                                      {r.targetName}
+                                      {r.targetVerified && (
+                                        <VerifiedBadge size="xs" className="inline-flex align-middle ml-1" />
+                                      )}{' '}
                                       <span className="text-slate-400">({r.targetEmail || 'unknown'})</span>
                                     </span>
                                     <span>
@@ -1269,6 +1276,9 @@ export function AdminDashboard({
                                         Reporter:
                                       </strong>{' '}
                                       {r.reporterName}
+                                      {r.reporterVerified && (
+                                        <VerifiedBadge size="xs" className="inline-flex align-middle ml-1" />
+                                      )}
                                     </span>
                                   </div>
 
@@ -1524,7 +1534,7 @@ export function AdminDashboard({
                       />
                     </div>
                     <div className="flex items-center gap-1.5 overflow-x-auto">
-                      {(['all', 'online', 'admins', 'warned', 'suspended'] as const).map((f) => (
+                      {(['all', 'online', 'verified', 'admins', 'warned', 'suspended'] as const).map((f) => (
                         <button
                           key={f}
                           type="button"
@@ -1566,6 +1576,7 @@ export function AdminDashboard({
                                   <span className="text-sm font-semibold text-[#0F172A] dark:text-white truncate">
                                     {u.displayName}
                                   </span>
+                                  {u.verified && <VerifiedBadge size="sm" />}
                                   {u.username && (
                                     <span className="text-xs text-slate-500 dark:text-slate-400">
                                       @{u.username}
@@ -1599,90 +1610,113 @@ export function AdminDashboard({
                               </div>
                             </div>
 
-                            {!isSelf && (
-                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => {
-                                    setWarnTarget({ userId: u.id, name: u.displayName });
-                                    setWarnMessage('');
-                                  }}
-                                  className="min-h-[34px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-500/10 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <AlertTriangle className="w-3.5 h-3.5" />
-                                  <span>Warn</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    u.isSuspended
-                                      ? void handleUserPatch(u.id, { isSuspended: false })
-                                      : (setSuspendTarget({ userId: u.id, name: u.displayName }),
-                                        setSuspendReason(''))
-                                  }
-                                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
-                                    u.isSuspended
-                                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                                      : 'border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10'
-                                  }`}
-                                >
-                                  {u.isSuspended ? (
-                                    <>
-                                      <ShieldCheck className="w-3.5 h-3.5" />
-                                      <span>Restore</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Ban className="w-3.5 h-3.5" />
-                                      <span>Suspend</span>
-                                    </>
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    void handleUserPatch(u.id, {
-                                      role: u.role === 'admin' ? 'user' : 'admin',
-                                    })
-                                  }
-                                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  {u.role === 'admin' ? (
-                                    <>
-                                      <ShieldOff className="w-3.5 h-3.5" />
-                                      <span>Demote</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Shield className="w-3.5 h-3.5" />
-                                      <span>Make Admin</span>
-                                    </>
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleRevokeSessions(u.id)}
-                                  title="Force sign out on all devices"
-                                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <LogOut className="w-3.5 h-3.5" />
-                                  <span>Kick</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleDeleteUser(u.id, u.email)}
-                                  title="Delete account"
-                                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-xs font-semibold cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleUserPatch(u.id, { verified: !u.verified })
+                                }
+                                title={
+                                  u.verified
+                                    ? 'Revoke verified checkmark across Pulse'
+                                    : 'Grant verified checkmark across Pulse'
+                                }
+                                className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                  u.verified
+                                    ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                                    : 'border border-indigo-300 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/10'
+                                }`}
+                              >
+                                <BadgeCheck className="w-3.5 h-3.5" />
+                                <span>{u.verified ? 'Unverify' : 'Verify'}</span>
+                              </button>
+
+                              {!isSelf && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      setWarnTarget({ userId: u.id, name: u.displayName });
+                                      setWarnMessage('');
+                                    }}
+                                    className="min-h-[34px] px-2.5 rounded-lg border border-amber-300 dark:border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-500/10 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                    <span>Warn</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      u.isSuspended
+                                        ? void handleUserPatch(u.id, { isSuspended: false })
+                                        : (setSuspendTarget({ userId: u.id, name: u.displayName }),
+                                          setSuspendReason(''))
+                                    }
+                                    className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                      u.isSuspended
+                                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                        : 'border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10'
+                                    }`}
+                                  >
+                                    {u.isSuspended ? (
+                                      <>
+                                        <ShieldCheck className="w-3.5 h-3.5" />
+                                        <span>Restore</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Ban className="w-3.5 h-3.5" />
+                                        <span>Suspend</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      void handleUserPatch(u.id, {
+                                        role: u.role === 'admin' ? 'user' : 'admin',
+                                      })
+                                    }
+                                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {u.role === 'admin' ? (
+                                      <>
+                                        <ShieldOff className="w-3.5 h-3.5" />
+                                        <span>Demote</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Shield className="w-3.5 h-3.5" />
+                                        <span>Make Admin</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleRevokeSessions(u.id)}
+                                    title="Force sign out on all devices"
+                                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <LogOut className="w-3.5 h-3.5" />
+                                    <span>Kick</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleDeleteUser(u.id, u.email)}
+                                    title="Delete account"
+                                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-xs font-semibold cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
                         );
                       })
@@ -2066,7 +2100,7 @@ export function AdminDashboard({
                           type="email"
                           value={smtpFromEmail}
                           onChange={(e) => setSmtpFromEmail(e.target.value)}
-                          placeholder="info@mailsystem.xperiserv.in"
+                          placeholder="noreply@allienticlab.in"
                           className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-[#0F172A] dark:text-white"
                         />
                       </label>
