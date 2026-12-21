@@ -69,17 +69,11 @@ export default defineConfig(() => {
             },
           ],
         },
-        workbox: {
+        strategies: 'injectManifest',
+        srcDir: 'src',
+        filename: 'sw.ts',
+        injectManifest: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [
-            /^\/api\//,
-            /^\/socket\.io\//,
-            /^\/uploads\//,
-            /^\/\.well-known\//,
-            /^\/privacy-policy$/,
-            /^\/terms$/,
-            /^\/account-deletion$/,
-          ],
         },
         devOptions: {
           enabled: true,

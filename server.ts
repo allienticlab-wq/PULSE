@@ -19,6 +19,19 @@ import {
 } from './src/lib/cloudflareRealtimeServer.ts';
 import { resolveIceServersConfig } from './src/lib/iceConfig.ts';
 import { testIntegrationConnection } from './src/lib/adminIntegrations.ts';
+import { sanitizePushEndpoint } from './src/lib/webPush.ts';
+import {
+  countPushSubscriptionsForUser,
+  deletePushSubscription,
+  deletePushSubscriptionById,
+  dispatchCallDismissPushNotifications,
+  dispatchCallPushNotifications,
+  dispatchMessagePushNotifications,
+  getOrEnsureVapidConfig,
+  listPushSubscriptionsForUser,
+  sendTestPushToUser,
+  upsertPushSubscription,
+} from './src/db/pushQueries.ts';
 import { WALLPAPER_IDS } from './src/lib/wallpapers.ts';
 import {
   clearSessionCookie,
@@ -207,6 +220,22 @@ const profilePatchSchema = z.object({
   locale: z.enum(['en', 'es', 'fr', 'de', 'ja']).optional(),
   chatWallpaper: z.enum(WALLPAPER_IDS).optional(),
   onboarded: z.boolean().optional(),
+  pushShowPreviews: z.boolean().optional(),
+  pushMessagesEnabled: z.boolean().optional(),
+  pushGroupsEnabled: z.boolean().optional(),
+  pushCallsEnabled: z.boolean().optional(),
+});
+
+const pushSubscribeSchema = z.object({
+  endpoint: z.string().min(10).max(2048),
+  keys: z.object({
+    p256dh: z.string().min(16).max(512),
+    auth: z.string().min(8).max(256),
+  }),
+});
+
+const pushUnsubscribeSchema = z.object({
+  endpoint: z.string().min(10).max(2048),
 });
 
 const sendMessageSchema = z.object({
@@ -1015,6 +1044,114 @@ export function createPulseServer() {
     }
   });
 
+  // ---- Background Web Push Subscription Routes ----
+  app.get('/api/push/public-key', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const userRow = await resolveCurrentUser(req);
+      const [{ vapid, webPushEnabled }, subscriptionCount] = await Promise.all([
+        getOrEnsureVapidConfig(),
+        countPushSubscriptionsForUser(userRow.id),
+      ]);
+      res.json({
+        enabled: webPushEnabled,
+        publicKey: webPushEnabled ? vapid.publicKey : '',
+        subscriptionCount,
+      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to load push configuration.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/push/subscriptions', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const userRow = await resolveCurrentUser(req);
+      const subscriptions = await listPushSubscriptionsForUser(userRow.id);
+      res.json({ subscriptions });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to list push devices.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/push/subscribe', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const parsed = pushSubscribeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid push subscription payload.' });
+        return;
+      }
+      let safeEndpoint: string;
+      try {
+        safeEndpoint = sanitizePushEndpoint(parsed.data.endpoint);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid push endpoint.' });
+        return;
+      }
+      const userRow = await resolveCurrentUser(req);
+      const subscription = await upsertPushSubscription(
+        userRow.id,
+        {
+          endpoint: safeEndpoint,
+          p256dh: parsed.data.keys.p256dh.trim(),
+          auth: parsed.data.keys.auth.trim(),
+        },
+        String(req.headers['user-agent'] ?? ''),
+      );
+      const subscriptionCount = await countPushSubscriptionsForUser(userRow.id);
+      res.status(201).json({ subscription, subscriptionCount });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to save push subscription.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/push/unsubscribe', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const parsed = pushUnsubscribeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid unsubscribe payload.' });
+        return;
+      }
+      const userRow = await resolveCurrentUser(req);
+      await deletePushSubscription(userRow.id, parsed.data.endpoint.trim());
+      const subscriptionCount = await countPushSubscriptionsForUser(userRow.id);
+      res.json({ ok: true, subscriptionCount });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to remove push subscription.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/push/subscriptions/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const subId = Number(req.params.id);
+      if (!Number.isInteger(subId) || subId <= 0) {
+        res.status(400).json({ error: 'Invalid subscription ID.' });
+        return;
+      }
+      const userRow = await resolveCurrentUser(req);
+      await deletePushSubscriptionById(userRow.id, subId);
+      const subscriptionCount = await countPushSubscriptionsForUser(userRow.id);
+      res.json({ ok: true, subscriptionCount });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to remove push device.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/push/test', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const userRow = await resolveCurrentUser(req);
+      const result = await sendTestPushToUser(userRow.id);
+      res.json({ ok: result.sent > 0, ...result });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to send test alert.';
+      const status = msg.includes('No subscribed device') ? 400 : msg.includes('disabled') ? 403 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
   app.get('/api/users/search', requireAuth, async (req: AuthRequest, res) => {
     try {
       const userRow = await resolveCurrentUser(req);
@@ -1236,6 +1373,17 @@ export function createPulseServer() {
         io.to(`conv:${conversationId}`).emit('message:new', message);
         for (const memberId of memberIds) {
           io.to(`user:${memberId}`).emit('conversations:refresh');
+        }
+        if (parsed.data.type !== 'system') {
+          void dispatchMessagePushNotifications({
+            conversationId,
+            senderId: userRow.id,
+            senderName: userRow.displayName,
+            type: parsed.data.type,
+            body: parsed.data.body,
+            encrypted: Boolean(parsed.data.encrypted),
+            mentions: parsed.data.mentions ?? [],
+          }).catch(() => {});
         }
       }
 
@@ -2008,14 +2156,28 @@ export function createPulseServer() {
         if (typeof uid === 'number') joinedRoomUserIds.add(uid);
       }
 
+      const pushCallRecipientIds: number[] = [];
       for (const memberId of result.memberIds) {
         const personalized = await getCallByIdForUser(result.call.id, memberId);
         if (!personalized) continue;
         // Always ring recipients who are not already inside the live call room (even when reused)
         if (memberId !== userRow.id && (!result.reused || !joinedRoomUserIds.has(memberId))) {
           io.to(`user:${memberId}`).emit('call:incoming', personalized);
+          pushCallRecipientIds.push(memberId);
         }
         io.to(`user:${memberId}`).emit('call:updated', personalized);
+      }
+
+      if (pushCallRecipientIds.length > 0) {
+        void dispatchCallPushNotifications({
+          callId: result.call.id,
+          conversationId: result.call.conversationId,
+          conversationTitle: result.call.conversationTitle,
+          isGroup: result.call.isGroup,
+          callerName: userRow.displayName,
+          kind: result.call.kind,
+          recipientUserIds: pushCallRecipientIds,
+        }).catch(() => {});
       }
 
       const baseTransport = resolveCallTransportConfig({
@@ -2072,6 +2234,8 @@ export function createPulseServer() {
           io.to(`user:${memberId}`).emit('call:updated', personalized);
         }
       }
+      // Dismiss ringing notification on the answering user's other devices
+      void dispatchCallDismissPushNotifications(callId, [userRow.id]).catch(() => {});
 
       const baseTransport = resolveCallTransportConfig({
         kind: result.call.kind,
@@ -2271,6 +2435,7 @@ export function createPulseServer() {
       }
 
       if (result.ended) {
+        void dispatchCallDismissPushNotifications(callId, result.memberIds).catch(() => {});
         await emitCallSystemNotice(
           result.call.conversationId,
           result.call.initiatorId,
@@ -2308,6 +2473,7 @@ export function createPulseServer() {
       }
 
       if (result.ended) {
+        void dispatchCallDismissPushNotifications(callId, result.memberIds).catch(() => {});
         const summary =
           result.call.durationSec > 0
             ? `${result.call.kind} call ended · ${formatCallDurationNotice(result.call.durationSec)}`

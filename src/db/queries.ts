@@ -83,6 +83,10 @@ export function mapUserRow(
     twoStepHint: forSelf ? (row.twoStepHint ?? null) : undefined,
     appLockEnabled: forSelf ? row.appLockEnabled : undefined,
     appLockTimeoutMin: forSelf ? row.appLockTimeoutMin : undefined,
+    pushShowPreviews: forSelf ? row.pushShowPreviews : undefined,
+    pushMessagesEnabled: forSelf ? row.pushMessagesEnabled : undefined,
+    pushGroupsEnabled: forSelf ? row.pushGroupsEnabled : undefined,
+    pushCallsEnabled: forSelf ? row.pushCallsEnabled : undefined,
   };
 }
 
@@ -228,6 +232,10 @@ export async function updateUserProfile(
     locale?: string;
     chatWallpaper?: string;
     onboarded?: boolean;
+    pushShowPreviews?: boolean;
+    pushMessagesEnabled?: boolean;
+    pushGroupsEnabled?: boolean;
+    pushCallsEnabled?: boolean;
   },
 ): Promise<typeof users.$inferSelect> {
   try {
@@ -248,6 +256,10 @@ export async function updateUserProfile(
     if (patch.locale !== undefined) updates.locale = patch.locale;
     if (patch.chatWallpaper !== undefined) updates.chatWallpaper = patch.chatWallpaper;
     if (patch.onboarded !== undefined) updates.onboarded = patch.onboarded;
+    if (patch.pushShowPreviews !== undefined) updates.pushShowPreviews = patch.pushShowPreviews;
+    if (patch.pushMessagesEnabled !== undefined) updates.pushMessagesEnabled = patch.pushMessagesEnabled;
+    if (patch.pushGroupsEnabled !== undefined) updates.pushGroupsEnabled = patch.pushGroupsEnabled;
+    if (patch.pushCallsEnabled !== undefined) updates.pushCallsEnabled = patch.pushCallsEnabled;
 
     const [updated] = await db
       .update(users)

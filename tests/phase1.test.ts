@@ -77,6 +77,14 @@ import {
   resetIceServerCache,
   resolveIceServersConfig,
 } from '../src/lib/iceConfig.ts';
+import {
+  buildCallPushPayload,
+  buildDismissCallPushPayload,
+  buildMessagePushPayload,
+  normalizeVapidSubject,
+  resolveVapidKeys,
+  sanitizePushEndpoint,
+} from '../src/lib/webPush.ts';
 import type { ConversationSummaryDTO, MessageDTO, UserProfile } from '../src/shared/types.ts';
 
 test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth gates', async (t) => {
@@ -116,6 +124,12 @@ test('Pulse Server (Phases 1–5): health, readiness, security headers, and auth
   // 3. Protected REST routes across Phases 1–5 require verified Firebase ID token
   const protectedEndpoints = [
     { method: 'GET', path: '/api/users/me' },
+    { method: 'GET', path: '/api/push/public-key' },
+    { method: 'GET', path: '/api/push/subscriptions' },
+    { method: 'POST', path: '/api/push/subscribe' },
+    { method: 'POST', path: '/api/push/unsubscribe' },
+    { method: 'DELETE', path: '/api/push/subscriptions/1' },
+    { method: 'POST', path: '/api/push/test' },
     { method: 'GET', path: '/api/conversations' },
     { method: 'GET', path: '/api/messages/search?q=hello' },
     { method: 'POST', path: '/api/conversations/dm' },
@@ -1211,3 +1225,140 @@ test('Pulse ICE/TURN cache invalidates on credential changes, supports forceRefr
   assert.equal(recovered[1].username, 'user-A');
   resetIceServerCache();
 });
+
+test('Pulse Web Push: endpoint SSRF validation, VAPID key resolution, and privacy-safe payloads', async () => {
+  // 1. Push endpoint validation: allow HTTPS public push services, block HTTP/local/metadata/credentials
+  assert.equal(
+    sanitizePushEndpoint('https://fcm.googleapis.com/fcm/send/abc123'),
+    'https://fcm.googleapis.com/fcm/send/abc123',
+  );
+  assert.throws(() => sanitizePushEndpoint('http://fcm.googleapis.com/fcm/send/abc'), /https:\/\//);
+  assert.throws(() => sanitizePushEndpoint('https://localhost/push'), /not allowed/);
+  assert.throws(() => sanitizePushEndpoint('https://127.0.0.1/push'), /not allowed/);
+  assert.throws(() => sanitizePushEndpoint('https://169.254.169.254/latest/meta-data'), /not allowed/);
+  assert.throws(() => sanitizePushEndpoint('https://user:pass@fcm.googleapis.com/push'), /credentials/);
+  assert.throws(() => sanitizePushEndpoint('https://fcm.googleapis.com/push#frag'), /fragments/);
+
+  // 2. VAPID subject normalization
+  assert.equal(
+    normalizeVapidSubject('', 'pulse.allienticlab.in'),
+    'mailto:support@pulse.allienticlab.in',
+  );
+  assert.equal(
+    normalizeVapidSubject('https://pulse.allienticlab.in', 'pulse.allienticlab.in'),
+    'https://pulse.allienticlab.in',
+  );
+
+  // 3. VAPID key auto-generation encrypts private key at rest, then DB & env priorities work
+  const captured: {
+    record: { vapidPublicKey: string; vapidPrivateKeyEnc: string; vapidSubject: string } | null;
+  } = { record: null };
+  const generated = await resolveVapidKeys({
+    appDomain: 'pulse.allienticlab.in',
+    env: {},
+    persist: async (rec) => {
+      captured.record = rec;
+    },
+  });
+  assert.equal(generated.source, 'generated');
+  assert.ok(generated.publicKey.length > 40);
+  assert.ok(generated.privateKey.length > 20);
+  assert.ok(captured.record !== null);
+  const persisted = captured.record;
+  assert.ok(!persisted.vapidPrivateKeyEnc.includes(generated.privateKey));
+
+  const fromDb = await resolveVapidKeys({
+    dbPublicKey: persisted.vapidPublicKey,
+    dbPrivateKeyEnc: persisted.vapidPrivateKeyEnc,
+    dbSubject: persisted.vapidSubject,
+    appDomain: 'pulse.allienticlab.in',
+    env: {},
+  });
+  assert.equal(fromDb.source, 'database');
+  assert.equal(fromDb.publicKey, generated.publicKey);
+  assert.equal(fromDb.privateKey, generated.privateKey);
+
+  const fromEnv = await resolveVapidKeys({
+    dbPublicKey: persisted.vapidPublicKey,
+    dbPrivateKeyEnc: persisted.vapidPrivateKeyEnc,
+    appDomain: 'pulse.allienticlab.in',
+    env: {
+      VAPID_PUBLIC_KEY: 'env-pub-key',
+      VAPID_PRIVATE_KEY: 'env-priv-key',
+      VAPID_SUBJECT: 'mailto:ops@pulse.allienticlab.in',
+    },
+  });
+  assert.equal(fromEnv.source, 'env');
+  assert.equal(fromEnv.publicKey, 'env-pub-key');
+  assert.equal(fromEnv.subject, 'mailto:ops@pulse.allienticlab.in');
+
+  // 4. Message push payloads honor privacy toggle, never expose ciphertext, and truncate long bodies
+  const dmShown = buildMessagePushPayload({
+    conversationId: 12,
+    isGroup: false,
+    senderName: 'Maya',
+    type: 'text',
+    body: 'A'.repeat(200),
+    encrypted: false,
+    showPreviews: true,
+  });
+  assert.equal(dmShown.title, 'Maya');
+  assert.equal(dmShown.url, '/?conv=12');
+  assert.equal(dmShown.tag, 'conv-12');
+  assert.ok(dmShown.body.length <= 140);
+  assert.ok(dmShown.body.endsWith('…'));
+
+  const dmHidden = buildMessagePushPayload({
+    conversationId: 12,
+    isGroup: false,
+    senderName: 'Maya',
+    type: 'text',
+    body: 'Top secret message',
+    encrypted: false,
+    showPreviews: false,
+  });
+  assert.equal(dmHidden.body, 'New message');
+
+  const dmEncrypted = buildMessagePushPayload({
+    conversationId: 12,
+    isGroup: false,
+    senderName: 'Maya',
+    type: 'text',
+    body: '{"iv":"abc","ct":"supersecret"}',
+    encrypted: true,
+    showPreviews: true,
+  });
+  assert.equal(dmEncrypted.body, 'Encrypted message');
+
+  const groupMention = buildMessagePushPayload({
+    conversationId: 34,
+    conversationTitle: 'Design Ops',
+    isGroup: true,
+    senderName: 'Alex',
+    type: 'image',
+    body: '',
+    encrypted: false,
+    mentioned: true,
+    showPreviews: true,
+  });
+  assert.equal(groupMention.title, 'Design Ops');
+  assert.equal(groupMention.body, 'Alex mentioned you: Sent a photo');
+
+  // 5. Call & call-dismiss payloads
+  const callPayload = buildCallPushPayload({
+    callId: 99,
+    conversationId: 12,
+    isGroup: false,
+    callerName: 'Maya',
+    kind: 'video',
+  });
+  assert.equal(callPayload.tag, 'call-99');
+  assert.equal(callPayload.url, '/?call=99');
+  assert.equal(callPayload.body, 'Incoming video call');
+  assert.equal(callPayload.requireInteraction, true);
+
+  const dismissPayload = buildDismissCallPushPayload(99);
+  assert.equal(dismissPayload.type, 'call_dismiss');
+  assert.equal(dismissPayload.tag, 'call-99');
+});
+

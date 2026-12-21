@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   Ban,
   Bell,
+  BellOff,
   Check,
   CloudUpload,
   Download,
@@ -15,6 +16,7 @@ import {
   LogOut,
   Moon,
   QrCode,
+  Send,
   Shield,
   ShieldCheck,
   Smartphone,
@@ -40,6 +42,13 @@ import { PULSE_LOCALES, t } from '../lib/i18n.ts';
 import { formatConversationDate } from '../lib/offlineQueue.ts';
 import { decryptBackupPayload, encryptBackupPayload } from '../lib/e2ee.ts';
 import { DEFAULT_WALLPAPER_ID, getWallpaperById } from '../lib/wallpapers.ts';
+import {
+  fetchWebPushStatus,
+  sendTestWebPush,
+  subscribeToWebPush,
+  unsubscribeFromWebPush,
+  type WebPushStatusDTO,
+} from '../lib/webPushClient.ts';
 import { Avatar } from './Avatar.tsx';
 import { PRESET_AVATARS } from './AuthGate.tsx';
 import { WallpaperGallery } from './WallpaperPicker.tsx';
@@ -148,6 +157,34 @@ export function SettingsView({
   const [notifPermission, setNotifPermission] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   );
+  const [pushStatus, setPushStatus] = useState<WebPushStatusDTO | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushTestBusy, setPushTestBusy] = useState(false);
+  const [pushNotice, setPushNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [pushMessagesEnabled, setPushMessagesEnabled] = useState<boolean>(
+    user.pushMessagesEnabled !== false,
+  );
+  const [pushGroupsEnabled, setPushGroupsEnabled] = useState<boolean>(
+    user.pushGroupsEnabled !== false,
+  );
+  const [pushCallsEnabled, setPushCallsEnabled] = useState<boolean>(
+    user.pushCallsEnabled !== false,
+  );
+  const [pushShowPreviews, setPushShowPreviews] = useState<boolean>(
+    user.pushShowPreviews !== false,
+  );
+
+  useEffect(() => {
+    setPushMessagesEnabled(user.pushMessagesEnabled !== false);
+    setPushGroupsEnabled(user.pushGroupsEnabled !== false);
+    setPushCallsEnabled(user.pushCallsEnabled !== false);
+    setPushShowPreviews(user.pushShowPreviews !== false);
+  }, [
+    user.pushMessagesEnabled,
+    user.pushGroupsEnabled,
+    user.pushCallsEnabled,
+    user.pushShowPreviews,
+  ]);
 
   // Linked devices & QR state
   const [devices, setDevices] = useState<LinkedDeviceDTO[]>([]);
@@ -233,8 +270,16 @@ export function SettingsView({
       loadStarred();
     } else if (section === 'security') {
       loadSecurityData();
+    } else if (section === 'privacy') {
+      void loadPushStatus();
     }
   }, [section, theme, user.uid, user.username]);
+
+  async function loadPushStatus() {
+    const status = await fetchWebPushStatus();
+    setPushStatus(status);
+    setNotifPermission(status.permission);
+  }
 
   async function loadSecurityData() {
     setLoadingBackup(true);
@@ -373,12 +418,110 @@ export function SettingsView({
   }
 
   async function handleEnableNotifications() {
-    if (typeof Notification === 'undefined') return;
+    setPushBusy(true);
+    setPushNotice(null);
     try {
-      const perm = await Notification.requestPermission();
-      setNotifPermission(perm);
+      const res = await subscribeToWebPush({ promptIfNeeded: true });
+      await loadPushStatus();
+      if (res.ok) {
+        setPushNotice({
+          type: 'ok',
+          text: 'Background notifications enabled on this device.',
+        });
+        onShowToast?.('Push alerts enabled on this device.');
+      } else {
+        setPushNotice({
+          type: 'err',
+          text: res.error || 'Could not enable background notifications.',
+        });
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleDisableNotifications() {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      await unsubscribeFromWebPush();
+      await loadPushStatus();
+      setPushNotice({
+        type: 'ok',
+        text: 'Background alerts turned off for this device.',
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleSendTestPush() {
+    setPushTestBusy(true);
+    setPushNotice(null);
+    try {
+      const res = await sendTestWebPush();
+      if (res.ok) {
+        setPushNotice({
+          type: 'ok',
+          text: `Test notification sent to ${res.sent} ${res.sent === 1 ? 'device' : 'devices'}.`,
+        });
+      } else {
+        setPushNotice({
+          type: 'err',
+          text: res.error || 'Could not deliver the test alert.',
+        });
+      }
+    } finally {
+      setPushTestBusy(false);
+    }
+  }
+
+  async function handleTogglePushPref(
+    field:
+      | 'pushMessagesEnabled'
+      | 'pushGroupsEnabled'
+      | 'pushCallsEnabled'
+      | 'pushShowPreviews',
+    nextVal: boolean,
+  ) {
+    const prevVal =
+      field === 'pushMessagesEnabled'
+        ? pushMessagesEnabled
+        : field === 'pushGroupsEnabled'
+          ? pushGroupsEnabled
+          : field === 'pushCallsEnabled'
+            ? pushCallsEnabled
+            : pushShowPreviews;
+
+    if (field === 'pushMessagesEnabled') setPushMessagesEnabled(nextVal);
+    if (field === 'pushGroupsEnabled') setPushGroupsEnabled(nextVal);
+    if (field === 'pushCallsEnabled') setPushCallsEnabled(nextVal);
+    if (field === 'pushShowPreviews') setPushShowPreviews(nextVal);
+
+    setSavingPrivacy(true);
+    try {
+      const res = await authFetch('/api/users/me', {
+        method: 'PATCH',
+        body: JSON.stringify({ [field]: nextVal }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        onProfileUpdated(data.user);
+      } else {
+        if (field === 'pushMessagesEnabled') setPushMessagesEnabled(prevVal);
+        if (field === 'pushGroupsEnabled') setPushGroupsEnabled(prevVal);
+        if (field === 'pushCallsEnabled') setPushCallsEnabled(prevVal);
+        if (field === 'pushShowPreviews') setPushShowPreviews(prevVal);
+        onShowToast?.('Could not save notification preference.');
+      }
     } catch {
-      // Ignore permission rejection
+      if (field === 'pushMessagesEnabled') setPushMessagesEnabled(prevVal);
+      if (field === 'pushGroupsEnabled') setPushGroupsEnabled(prevVal);
+      if (field === 'pushCallsEnabled') setPushCallsEnabled(prevVal);
+      if (field === 'pushShowPreviews') setPushShowPreviews(prevVal);
+      onShowToast?.('Network error saving notification preference.');
+    } finally {
+      setSavingPrivacy(false);
     }
   }
 
@@ -1752,34 +1895,138 @@ export function SettingsView({
                   </select>
                 </div>
 
-                {/* Browser Notifications */}
-                <div className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-1.5 text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                      <Bell className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                      <span>{t(locale, 'settings.notifications')}</span>
+                {/* Background Web Push Notifications */}
+                <div className="py-4 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                        <Bell className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                        <span>{t(locale, 'settings.notifications')}</span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {pushStatus && !pushStatus.serverEnabled
+                          ? 'Background push notifications are currently disabled by your administrator.'
+                          : notifPermission === 'denied'
+                            ? 'Notifications are blocked in your browser site settings.'
+                            : notifPermission === 'unsupported'
+                              ? 'This browser does not support background Web Push alerts.'
+                              : pushStatus?.subscribedOnDevice
+                                ? `Active on this device · ${pushStatus.subscriptionCount} ${pushStatus.subscriptionCount === 1 ? 'device' : 'devices'} connected`
+                                : 'Get instant alerts for chats and calls even when Pulse is closed.'}
+                      </p>
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      {t(locale, 'settings.notificationsHint')}
-                    </p>
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      {pushStatus?.subscribedOnDevice && notifPermission === 'granted' ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={pushTestBusy || pushBusy || !pushStatus.serverEnabled}
+                            onClick={handleSendTestPush}
+                            className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>{pushTestBusy ? 'Sending…' : 'Send test'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={pushBusy}
+                            onClick={handleDisableNotifications}
+                            className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-rose-300 dark:hover:border-rose-800 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <BellOff className="w-3.5 h-3.5" />
+                            <span>{pushBusy ? 'Turning off…' : 'Turn off'}</span>
+                          </button>
+                        </>
+                      ) : notifPermission === 'denied' ? (
+                        <span className="text-xs text-slate-400">Blocked in browser</span>
+                      ) : notifPermission === 'unsupported' ? (
+                        <span className="text-xs text-slate-400">Unavailable</span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={pushBusy || (pushStatus !== null && !pushStatus.serverEnabled)}
+                          onClick={handleEnableNotifications}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {pushBusy ? 'Enabling…' : 'Enable alerts'}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  {notifPermission === 'granted' ? (
-                    <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
-                      Enabled
-                    </span>
-                  ) : notifPermission === 'denied' ? (
-                    <span className="text-xs text-slate-400 shrink-0">Blocked in browser</span>
-                  ) : notifPermission === 'unsupported' ? (
-                    <span className="text-xs text-slate-400 shrink-0">Unavailable</span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={handleEnableNotifications}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer shrink-0"
+
+                  {pushNotice && (
+                    <p
+                      className={`text-xs px-3 py-2 rounded-lg border ${
+                        pushNotice.type === 'ok'
+                          ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-300'
+                      }`}
                     >
-                      Enable alerts
-                    </button>
+                      {pushNotice.text}
+                    </p>
                   )}
+
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80 pl-1 border-l-2 border-slate-100 dark:border-slate-800 ml-1">
+                    {(
+                      [
+                        {
+                          key: 'pushMessagesEnabled',
+                          label: 'Direct messages',
+                          hint: 'Notify when you receive a new 1-on-1 message.',
+                          value: pushMessagesEnabled,
+                        },
+                        {
+                          key: 'pushGroupsEnabled',
+                          label: 'Group messages',
+                          hint: 'Muted groups stay quiet unless someone @mentions you.',
+                          value: pushGroupsEnabled,
+                        },
+                        {
+                          key: 'pushCallsEnabled',
+                          label: 'Incoming calls',
+                          hint: 'Ring for voice and video calls with Answer and Decline actions.',
+                          value: pushCallsEnabled,
+                        },
+                        {
+                          key: 'pushShowPreviews',
+                          label: 'Show message previews',
+                          hint: 'Display sender and snippet on lock screens. Encrypted messages never expose text.',
+                          value: pushShowPreviews,
+                        },
+                      ] as const
+                    ).map((item) => (
+                      <div
+                        key={item.key}
+                        className="py-3 pl-3 flex items-center justify-between gap-4"
+                      >
+                        <div>
+                          <div className="text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                            {item.label}
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            {item.hint}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-label={item.label}
+                          aria-checked={item.value}
+                          disabled={savingPrivacy}
+                          onClick={() => void handleTogglePushPref(item.key, !item.value)}
+                          className={`w-10 h-5.5 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 disabled:opacity-60 ${
+                            item.value ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`block w-4.5 h-4.5 rounded-full bg-white transition-transform ${
+                              item.value ? 'translate-x-4.5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             </div>

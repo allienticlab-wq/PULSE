@@ -440,6 +440,10 @@ export function mapSystemSettingsDTO(
     androidMinVersion: row.androidMinVersion,
     androidDownloadUrl: row.androidDownloadUrl,
     webPushEnabled: row.webPushEnabled,
+    vapidConfigured: Boolean(
+      (process.env['VAPID_PUBLIC_KEY']?.trim() && process.env['VAPID_PRIVATE_KEY']?.trim()) ||
+        (row.vapidPublicKey?.trim() && row.vapidPrivateKeyEnc?.trim()),
+    ),
     smtpProvider: (row.smtpProvider as SmtpProviderPreset) || 'zoho_in',
     smtpHost: row.smtpHost,
     smtpPort: row.smtpPort,

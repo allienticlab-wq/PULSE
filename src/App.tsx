@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { authFetch, logOut, restoreSession } from './lib/firebase.ts';
 import { connectPulseSocket, disconnectPulseSocket, getPulseSocket } from './lib/socket.ts';
+import { isWebPushSupported, subscribeToWebPush } from './lib/webPushClient.ts';
 import {
   enqueueOfflineMessage,
   loadLocalDrafts,
@@ -711,8 +712,88 @@ export default function App() {
           }
         })
         .catch(() => {});
+      return;
+    }
+
+    const convParam = params.get('conv');
+    if (convParam) {
+      const convId = Number(convParam);
+      params.delete('conv');
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+      if (Number.isInteger(convId) && convId > 0) {
+        setActiveTab('chats');
+        setActiveConvId(convId);
+      }
+      return;
+    }
+
+    const callParam = params.get('call');
+    if (callParam) {
+      const callId = Number(callParam);
+      params.delete('call');
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+      if (Number.isInteger(callId) && callId > 0) {
+        setActiveTab('calls');
+        authFetch('/api/calls/active')
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data: { calls?: CallSessionDTO[] } | null) => {
+            const match = data?.calls?.find((c) => c.id === callId);
+            if (match && !activeCallSessionRef.current) {
+              setIncomingCall(match);
+            }
+          })
+          .catch(() => {});
+      }
     }
   }, [profile?.onboarded, profile?.username, fetchConversations, showToast]);
+
+  // Silently keep push subscription registered when notification permission is already granted
+  useEffect(() => {
+    if (!profile?.onboarded) return;
+    if (!isWebPushSupported() || Notification.permission !== 'granted') return;
+    void subscribeToWebPush({ promptIfNeeded: false }).catch(() => {});
+  }, [profile?.onboarded, profile?.id]);
+
+  // Route clicks from background push notifications when Pulse is already open
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string;
+        conversationId?: number | null;
+        callId?: number | null;
+        action?: string;
+      } | null;
+      if (!data || data.type !== 'pulse:notification_click') return;
+
+      if (data.callId && data.callId > 0) {
+        setActiveTab('calls');
+        authFetch('/api/calls/active')
+          .then((res) => (res.ok ? res.json() : null))
+          .then((json: { calls?: CallSessionDTO[] } | null) => {
+            const match = json?.calls?.find((c) => c.id === data.callId);
+            if (match && !activeCallSessionRef.current) {
+              setIncomingCall(match);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
+      if (data.conversationId && data.conversationId > 0) {
+        setActiveTab('chats');
+        setActiveConvId(data.conversationId);
+        void fetchConversations();
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [fetchConversations]);
 
   // Select first conversation automatically on wide desktop viewports
   useEffect(() => {

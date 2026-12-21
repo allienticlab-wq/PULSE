@@ -24,6 +24,18 @@ export interface UserProfile {
   twoStepHint?: string | null;
   appLockEnabled?: boolean;
   appLockTimeoutMin?: number;
+  pushShowPreviews?: boolean;
+  pushMessagesEnabled?: boolean;
+  pushGroupsEnabled?: boolean;
+  pushCallsEnabled?: boolean;
+}
+
+export interface PushSubscriptionSummaryDTO {
+  id: number;
+  endpointHost: string;
+  userAgent: string;
+  createdAt: string;
+  lastUsedAt: string;
 }
 
 export interface LinkedDeviceDTO {
@@ -481,6 +493,7 @@ export interface SystemSettingsDTO {
   customTurnSource: IntegrationSource;
   cdnBaseUrl: string;
   cdnSource: IntegrationSource;
+  vapidConfigured?: boolean;
   updatedAt: string;
 }
 

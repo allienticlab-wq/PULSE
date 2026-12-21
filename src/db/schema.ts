@@ -36,6 +36,10 @@ export const users = pgTable('users', {
   twoStepEnabled: boolean('two_step_enabled').default(false).notNull(),
   appLockEnabled: boolean('app_lock_enabled').default(false).notNull(),
   appLockTimeoutMin: integer('app_lock_timeout_min').default(5).notNull(),
+  pushShowPreviews: boolean('push_show_previews').default(true).notNull(),
+  pushMessagesEnabled: boolean('push_messages_enabled').default(true).notNull(),
+  pushGroupsEnabled: boolean('push_groups_enabled').default(true).notNull(),
+  pushCallsEnabled: boolean('push_calls_enabled').default(true).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -814,9 +818,29 @@ export const systemSettings = pgTable('system_settings', {
   turnUsername: text('turn_username').default('').notNull(),
   turnCredentialEnc: text('turn_credential_enc'),
   cdnBaseUrl: text('cdn_base_url').default('').notNull(),
+  vapidPublicKey: text('vapid_public_key').default('').notNull(),
+  vapidPrivateKeyEnc: text('vapid_private_key_enc'),
+  vapidSubject: text('vapid_subject').default('').notNull(),
   updatedBy: integer('updated_by').references(() => users.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+export const pushSubscriptions = pgTable(
+  'push_subscriptions',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    endpoint: text('endpoint').notNull().unique(),
+    p256dh: text('p256dh').notNull(),
+    auth: text('auth').notNull(),
+    userAgent: text('user_agent').default('').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    lastUsedAt: timestamp('last_used_at').defaultNow().notNull(),
+  },
+  (table) => [index('push_subscriptions_user_idx').on(table.userId)],
+);
 
 export const systemAnnouncements = pgTable(
   'system_announcements',
